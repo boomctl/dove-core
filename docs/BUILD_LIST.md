@@ -65,7 +65,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 
 ## CORE-002 — Fail request uploads before buffering unsupported files
 
-**Priority:** P0 — **✅ DONE:** `/rmeta` now returns `max_upload`; the page reads it and rejects an oversized file at selection and again before requesting an upload grant, with an accessible error and no `arrayBuffer`/`/up`/S3/`/done` call. Boundary (cap-1/cap/cap+1) tested via `assets/byte-compat-harness.mjs` + `tests/browser_crypto_compat.rs`.
+**Priority:** P0 — **✅ DONE:** `/rmeta` surfaces `max_upload`; the page rejects an over-cap file at selection + before encrypt/`/up` (never buffers, never burns a handout); drift-guarded (`served_page_upload_cap_matches_module`). — **✅ DONE:** `/rmeta` now returns `max_upload`; the page reads it and rejects an oversized file at selection and again before requesting an upload grant, with an accessible error and no `arrayBuffer`/`/up`/S3/`/done` call. Boundary (cap-1/cap/cap+1) tested via `assets/byte-compat-harness.mjs` + `tests/browser_crypto_compat.rs`.
 
 **Problem:** the request page calls `file.arrayBuffer()` before the 512 MiB S3 policy rejects an oversized upload. That can consume substantial memory and fails too late.
 
