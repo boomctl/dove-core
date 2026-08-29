@@ -88,6 +88,10 @@ The full design and threat model live in [docs/DESIGN.md](docs/DESIGN.md); the
 file-request feature in [docs/REQUEST.md](docs/REQUEST.md). The `dove` CLI that
 wraps this library is at [boomctl/dove](https://github.com/boomctl/dove).
 
+Core, gate, provisioning, and embedded-page follow-up work is tracked in the
+agent-ready [OSS build list](docs/BUILD_LIST.md). Hosted-service and desktop plans
+are explicitly out of scope.
+
 ## Acknowledgments
 
 `dove-core` is co-built with [Claude](https://www.anthropic.com/claude)
