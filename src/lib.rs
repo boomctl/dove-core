@@ -10,3 +10,5 @@
 
 pub mod crypto;
 pub mod duration;
+pub mod error;
+pub mod progress;
