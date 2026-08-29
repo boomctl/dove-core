@@ -50,13 +50,82 @@ pub fn front_gate(
 ) -> Result<Front> {
     if let Some(dist_id) = existing_distribution {
         progress.step("cloudfront (reuse)");
-        let domain = distribution_domain(profile, dist_id);
-        if domain.is_ok() {
-            progress.done("cloudfront (reuse)");
+        // A re-provision must apply the request feature's CloudFront changes to
+        // an ALREADY-LIVE distribution (default behavior allows POST for the
+        // upload finalize; the `/r/*` behavior). These live only in
+        // `distribution_config` (the CREATE path), so without this a re-provision
+        // never delivers them to an existing distribution.
+        //
+        // Ensure the page-rewrite function exists (create-or-skip; deterministic
+        // ARN). We deliberately do NOT update its code here: the shared `/d/`
+        // rewrite fn is left untouched, so an existing distribution's `/r/*` may
+        // not yet collapse to a single cache entry — that `/r/` collapse is a
+        // deferred optimization, not a correctness requirement.
+        let page_fn_arn = ensure_page_function(profile, account)?;
+
+        // Surgical merge, mirroring `add_alias`: fetch the CURRENT config and
+        // modify ONLY the default behavior's methods + the `/r/*` behavior,
+        // preserving everything else. A wholesale `update-distribution` with
+        // `distribution_config` would emit `CloudFrontDefaultCertificate:true`
+        // with no aliases and STRIP the custom domain (share.dove.sh) + ACM cert
+        // that `add_alias` attached.
+        let out = aws(
+            profile,
+            &[
+                "cloudfront",
+                "get-distribution-config",
+                "--id",
+                dist_id,
+                "--output",
+                "json",
+            ],
+        )?;
+        if !out.status.success() {
+            bail!(
+                "get-distribution-config: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let etag = v["ETag"]
+            .as_str()
+            .ok_or_else(|| anyhow!("no ETag"))?
+            .to_string();
+        let mut cfg = v["DistributionConfig"].clone();
+        merge_request_behaviors(&mut cfg, &page_fn_arn);
+
+        let tmp = std::env::temp_dir().join(format!("dove-dist-{dist_id}.json"));
+        std::fs::write(&tmp, cfg.to_string())?;
+        let cfg_arg = format!("file://{}", tmp.display());
+        let out = aws(
+            profile,
+            &[
+                "cloudfront",
+                "update-distribution",
+                "--id",
+                dist_id,
+                "--distribution-config",
+                &cfg_arg,
+                "--if-match",
+                &etag,
+                "--output",
+                "json",
+            ],
+        );
+        let _ = std::fs::remove_file(&tmp);
+        let out = out?;
+        if !out.status.success() {
+            bail!(
+                "update-distribution: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+
+        let domain = distribution_domain(profile, dist_id)?;
+        progress.done("cloudfront (reuse)");
         return Ok(Front {
             distribution_id: dist_id.to_string(),
-            domain: domain?,
+            domain,
         });
     }
     // The page cache-key rewrite function must exist before the distribution
@@ -289,6 +358,43 @@ fn cache_behavior(path: &str, cache_policy: &str, fn_arn: Option<&str>) -> serde
     })
 }
 
+/// Apply the request feature's two CloudFront changes to a `DistributionConfig`
+/// value, **in place**, preserving everything else (Aliases, ViewerCertificate,
+/// Origins, Comment, and any other cache behaviors). PURE — no I/O; the reuse
+/// path in `front_gate` feeds it the LIVE fetched config so a re-provision
+/// updates an existing distribution without stripping its custom domain/cert.
+///
+/// 1. The default behavior must allow POST — the request feature's upload
+///    finalize, `POST {origin}/done/<id>`, is the only POST on the whole gate,
+///    and CloudFront 403s any method outside `AllowedMethods` before it reaches
+///    the origin. POST is never cached, though: `CachedMethods` stays GET/HEAD.
+/// 2. A `/r/*` cache behavior (the request-agnostic upload page) is ensured,
+///    carrying the page-rewrite function.
+///
+/// Idempotent: a second application adds no behavior and leaves `Quantity`
+/// stable (it matches on `PathPattern == "/r/*"`).
+fn merge_request_behaviors(config: &mut serde_json::Value, page_fn_arn: &str) {
+    config["DefaultCacheBehavior"]["AllowedMethods"] = serde_json::json!({
+        "Quantity": 7,
+        "Items": ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"],
+        "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}
+    });
+
+    // A distribution with zero cache behaviors can come back as `{"Quantity":0}`
+    // with no `Items`; normalize so there's always an array to append to.
+    if !config["CacheBehaviors"]["Items"].is_array() {
+        config["CacheBehaviors"] = serde_json::json!({"Quantity": 0, "Items": []});
+    }
+    let items = config["CacheBehaviors"]["Items"]
+        .as_array_mut()
+        .expect("CacheBehaviors.Items normalized to an array above");
+    if !items.iter().any(|b| b["PathPattern"] == "/r/*") {
+        items.push(cache_behavior("/r/*", CACHING_OPTIMIZED, Some(page_fn_arn)));
+    }
+    let len = items.len();
+    config["CacheBehaviors"]["Quantity"] = serde_json::json!(len);
+}
+
 /// The distribution config JSON. The **default** behavior is the dynamic gate (no
 /// caching, API Gateway origin). Three cached behaviors sit in front: `/d/*` (the
 /// share-agnostic page) and `/r/*` (the request-agnostic upload page) — each
@@ -405,5 +511,161 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(cached, vec!["GET", "HEAD"]);
+    }
+
+    // ── reuse-path merge (re-provision of an existing distribution) ──────────
+    //
+    // A live, custom-domained distribution config as CloudFront returns it: a
+    // share.dove.sh alias + its ACM ViewerCertificate (both added by
+    // `add_alias`), a GET/HEAD-only default behavior, and the `/d/*` + `/og.png`
+    // cache behaviors. Placeholder account id only. These prove the surgical
+    // merge applies the request feature's changes without touching the custom
+    // domain/cert (the footgun) and is idempotent.
+    const TEST_FN_ARN: &str = "arn:aws:cloudfront::000000000000:function/dove-page-rewrite";
+
+    fn live_config_with_custom_domain() -> serde_json::Value {
+        serde_json::json!({
+            "CallerReference": "dove-abc.execute-api.us-east-1.amazonaws.com",
+            "Comment": "dove gate",
+            "Enabled": true,
+            "Aliases": {"Quantity": 1, "Items": ["share.dove.sh"]},
+            "Origins": {"Quantity": 1, "Items": [{
+                "Id": "gate",
+                "DomainName": "abc.execute-api.us-east-1.amazonaws.com"
+            }]},
+            "DefaultCacheBehavior": {
+                "TargetOriginId": "gate",
+                "ViewerProtocolPolicy": "redirect-to-https",
+                "AllowedMethods": {
+                    "Quantity": 2, "Items": ["GET", "HEAD"],
+                    "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}
+                },
+                "CachePolicyId": CACHE_DISABLED,
+                "OriginRequestPolicyId": ALL_VIEWER_EXCEPT_HOST,
+                "Compress": true
+            },
+            "CacheBehaviors": {"Quantity": 2, "Items": [
+                cache_behavior("/d/*", CACHING_OPTIMIZED, Some(TEST_FN_ARN)),
+                cache_behavior("/og.png", CACHING_OPTIMIZED, None)
+            ]},
+            "ViewerCertificate": {
+                "ACMCertificateArn": "arn:aws:acm:us-east-1:000000000000:certificate/test",
+                "SSLSupportMethod": "sni-only",
+                "CloudFrontDefaultCertificate": false
+            }
+        })
+    }
+
+    fn path_patterns(config: &serde_json::Value) -> Vec<String> {
+        config["CacheBehaviors"]["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["PathPattern"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    // The footgun guard: the surgical merge must NOT strip the custom domain or
+    // its ACM certificate. A wholesale update-distribution would.
+    #[test]
+    fn merge_preserves_alias_and_cert() {
+        let mut cfg = live_config_with_custom_domain();
+        merge_request_behaviors(&mut cfg, TEST_FN_ARN);
+
+        assert_eq!(
+            cfg["Aliases"]["Items"].as_array().unwrap(),
+            &vec![serde_json::json!("share.dove.sh")]
+        );
+        assert_eq!(
+            cfg["ViewerCertificate"]["ACMCertificateArn"],
+            "arn:aws:acm:us-east-1:000000000000:certificate/test"
+        );
+        // Never flips back to the CloudFront default cert.
+        assert_eq!(
+            cfg["ViewerCertificate"]["CloudFrontDefaultCertificate"],
+            false
+        );
+        assert_eq!(cfg["ViewerCertificate"]["SSLSupportMethod"], "sni-only");
+        // Untouched surroundings.
+        assert_eq!(cfg["Comment"], "dove gate");
+        assert_eq!(cfg["Origins"]["Items"][0]["Id"], "gate");
+    }
+
+    // POST must reach the origin (for `POST /done/<id>`) but must NEVER be cached.
+    #[test]
+    fn merge_allows_post_but_caches_only_get_head() {
+        let mut cfg = live_config_with_custom_domain();
+        merge_request_behaviors(&mut cfg, TEST_FN_ARN);
+
+        let dm = &cfg["DefaultCacheBehavior"]["AllowedMethods"];
+        let allowed: Vec<&str> = dm["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            allowed.contains(&"POST"),
+            "default behavior must allow POST for /done"
+        );
+        let cached: Vec<&str> = dm["CachedMethods"]["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(cached, vec!["GET", "HEAD"]);
+    }
+
+    // The `/r/*` behavior is added (with the page fn) and the existing
+    // behaviors survive; Quantity tracks the real Items length.
+    #[test]
+    fn merge_adds_r_behavior() {
+        let mut cfg = live_config_with_custom_domain();
+        merge_request_behaviors(&mut cfg, TEST_FN_ARN);
+
+        let patterns = path_patterns(&cfg);
+        assert!(patterns.contains(&"/r/*".to_string()));
+        assert!(patterns.contains(&"/d/*".to_string()));
+        assert!(patterns.contains(&"/og.png".to_string()));
+
+        let items = cfg["CacheBehaviors"]["Items"].as_array().unwrap();
+        let r = items
+            .iter()
+            .find(|b| b["PathPattern"] == "/r/*")
+            .expect("/r/* behavior present");
+        assert_eq!(
+            r["FunctionAssociations"]["Items"][0]["FunctionARN"],
+            TEST_FN_ARN
+        );
+        assert_eq!(r["CachePolicyId"], CACHING_OPTIMIZED);
+        assert_eq!(
+            cfg["CacheBehaviors"]["Quantity"].as_u64().unwrap() as usize,
+            items.len()
+        );
+    }
+
+    // A second re-provision adds nothing and leaves Quantity stable.
+    #[test]
+    fn merge_is_idempotent() {
+        let mut cfg = live_config_with_custom_domain();
+        merge_request_behaviors(&mut cfg, TEST_FN_ARN);
+        let len_after_first = cfg["CacheBehaviors"]["Items"].as_array().unwrap().len();
+        let quantity_after_first = cfg["CacheBehaviors"]["Quantity"].as_u64().unwrap();
+
+        merge_request_behaviors(&mut cfg, TEST_FN_ARN);
+
+        let items = cfg["CacheBehaviors"]["Items"].as_array().unwrap();
+        let r_count = items.iter().filter(|b| b["PathPattern"] == "/r/*").count();
+        assert_eq!(r_count, 1, "exactly one /r/* behavior after two merges");
+        assert_eq!(items.len(), len_after_first);
+        assert_eq!(
+            cfg["CacheBehaviors"]["Quantity"].as_u64().unwrap(),
+            quantity_after_first
+        );
+        assert_eq!(
+            cfg["CacheBehaviors"]["Quantity"].as_u64().unwrap() as usize,
+            items.len()
+        );
     }
 }
