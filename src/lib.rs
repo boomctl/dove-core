@@ -8,6 +8,7 @@
 //!
 //! Being extracted from the CLI per [`docs/DESIGN.md`](../docs/DESIGN.md).
 
+pub mod backend;
 pub mod config;
 pub mod crypto;
 pub mod duration;
@@ -16,3 +17,4 @@ pub mod ledger;
 pub mod progress;
 pub mod s3;
 pub mod secrets;
+pub mod transfer;
