@@ -15,7 +15,10 @@ fn unknown_kind_without_plugin_is_legible() {
             config: Default::default(),
         }],
     };
-    let err = resolve(&reg).unwrap_err().to_string();
+    let err = resolve(&reg)
+        .err()
+        .expect("expected a missing-plugin error")
+        .to_string();
     assert!(err.contains("dove install cloud"), "got: {err}");
     std::env::remove_var("DOVE_PLUGINS");
     let _ = std::fs::remove_dir_all(&empty);
