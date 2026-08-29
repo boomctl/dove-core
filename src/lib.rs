@@ -8,6 +8,7 @@
 //!
 //! Being extracted from the CLI per [`docs/DESIGN.md`](../docs/DESIGN.md).
 
+pub mod config;
 pub mod crypto;
 pub mod duration;
 pub mod error;
