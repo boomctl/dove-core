@@ -150,6 +150,29 @@ fn served_page_crypto_matches_canonical_module() {
     }
 }
 
+/// CORE-002's size-check function is deliberately excluded from the crypto
+/// drift test above (so editing it can never trip that guard), but it still
+/// needs its own drift guard: without this, a future edit to the boundary
+/// operator (e.g. `>` → `>=`) in RequestSurface.astro, followed by a rebuild
+/// of request.html, would silently change the served page's cap-exact
+/// behavior while `request-crypto.mjs` — and every other test — stayed green.
+#[test]
+fn served_page_upload_cap_matches_module() {
+    let module_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/request-crypto.mjs");
+    let module = std::fs::read_to_string(&module_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", module_path.display()));
+    let served = REQUEST_PAGE;
+
+    let a = strip_ws(&extract_fn(&module, "exceedsUploadCap"));
+    let b = strip_ws(&extract_fn(served, "exceedsUploadCap"));
+    assert_eq!(
+        a, b,
+        "served request.html and request-crypto.mjs disagree on `exceedsUploadCap`. \
+         Edit BOTH copies together, then rebuild dove-site and copy \
+         dist/share/request/index.html to assets/request.html.",
+    );
+}
+
 /// CORE-002: the request page must reject a file over the gate's `max_upload`
 /// (from `/rmeta`) before ever calling `arrayBuffer`/encrypting/`/up`. The
 /// decision is a pure `size > cap` comparison (`exceedsUploadCap` in
