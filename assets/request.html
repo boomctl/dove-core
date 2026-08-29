@@ -7,11 +7,15 @@ body{min-height:100vh;background:radial-gradient(circle at 50% -15%,var(--green-
   // ── Browser encrypt: byte-identical to Rust crypto::{encrypt,encrypt_meta}
   // and the exact inverse of share.html's decrypt/decryptMeta. The requester's
   // `dove requests get` (Rust crypto::decrypt/decrypt_meta) opens what we upload,
-  // so these bytes MUST match. This is a copy of dove-core/assets/request-crypto.mjs
-  // (kept in sync; that module is the one the Node byte-compat harness runs).
+  // so these bytes MUST match. The four functions below (b64urlToBytes,
+  // bytesToB64url, encrypt, encryptMeta) are a TEXT-IDENTICAL copy — minus the
+  // `export` keyword — of dove-core/assets/request-crypto.mjs. dove-core's Rust
+  // drift test (tests/browser_crypto_compat.rs) FAILS if the served copy here and
+  // that module ever diverge, and the Node harness runs the module against a
+  // fixture the Rust byte-compat test decrypts. Edit both copies together.
   const MAGIC = [0x44, 0x4f, 0x56, 0x45]; // "DOVE"
   const VERSION = 1;
-  const DEFAULT_CHUNK = 1 << 20; // 1 MiB — matches Rust crypto::DEFAULT_CHUNK
+  const DEFAULT_CHUNK = 1 << 20;
 
   function b64urlToBytes(s) {
     let b64 = s.replace(/-/g, '+').replace(/_/g, '/');
@@ -21,39 +25,53 @@ body{min-height:100vh;background:radial-gradient(circle at 50% -15%,var(--green-
     for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
     return u;
   }
+
   function bytesToB64url(bytes) {
     let bin = '';
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
-  // Encrypt into the chunked AES-256-GCM DOVE container. Header
-  // "DOVE"|ver|prefix(8)|chunkSize(4 BE); chunks is_last(1)|ctLen(4 BE)|ct. Per
-  // chunk nonce = prefix||counter(4 BE), AAD = counter(4 BE)||is_last. Mirrors
-  // Rust's short-read loop (empty input → one empty is_last chunk; an exact
-  // multiple → a trailing empty is_last chunk).
-  async function encrypt(data, keyBytes, chunkSize, onProgress) {
-    chunkSize = chunkSize || DEFAULT_CHUNK;
+
+  async function encrypt(data, keyBytes, chunkSize = DEFAULT_CHUNK, onProgress) {
     const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
     const pt = data instanceof Uint8Array ? data : new Uint8Array(data);
     const total = pt.length;
+
     const header = new Uint8Array(17);
-    header.set(MAGIC, 0); header[4] = VERSION;
-    const prefix = new Uint8Array(8); crypto.getRandomValues(prefix); header.set(prefix, 5);
+    header.set(MAGIC, 0);
+    header[4] = VERSION;
+    const prefix = new Uint8Array(8);
+    crypto.getRandomValues(prefix);
+    header.set(prefix, 5);
     new DataView(header.buffer).setUint32(13, chunkSize, false);
+
     const parts = [header];
-    let counter = 0, offset = 0;
+    let counter = 0;
+    let offset = 0;
     for (;;) {
-      const block = pt.subarray(offset, Math.min(offset + chunkSize, total));
+      const end = Math.min(offset + chunkSize, total);
+      const block = pt.subarray(offset, end);
       const n = block.length;
-      const isLast = n < chunkSize;
-      const nonce = new Uint8Array(12); nonce.set(prefix, 0);
+      const isLast = n < chunkSize; // a short (incl. empty) read means EOF
+
+      const nonce = new Uint8Array(12);
+      nonce.set(prefix, 0);
       new DataView(nonce.buffer).setUint32(8, counter, false);
       const aad = new Uint8Array(5);
-      new DataView(aad.buffer).setUint32(0, counter, false); aad[4] = isLast ? 1 : 0;
-      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad }, key, block));
-      const frame = new Uint8Array(5); frame[0] = isLast ? 1 : 0;
+      new DataView(aad.buffer).setUint32(0, counter, false);
+      aad[4] = isLast ? 1 : 0;
+
+      const ctBuf = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: nonce, additionalData: aad },
+        key,
+        block,
+      );
+      const ct = new Uint8Array(ctBuf);
+      const frame = new Uint8Array(5);
+      frame[0] = isLast ? 1 : 0;
       new DataView(frame.buffer).setUint32(1, ct.length, false);
       parts.push(frame, ct);
+
       offset += n;
       if (onProgress) onProgress(total ? offset / total : 1);
       if (isLast) break;
@@ -61,17 +79,21 @@ body{min-height:100vh;background:radial-gradient(circle at 50% -15%,var(--green-
     }
     return new Blob(parts);
   }
-  // Encrypt a metadata blob: meta_key = SHA-256(secret ‖ "dove-meta-v1");
-  // blob = nonce(12)||AES-256-GCM(meta_key, plaintext, no-aad); base64url-nopad.
+
   async function encryptMeta(plaintextBytes, secretBytes) {
     const label = new TextEncoder().encode('dove-meta-v1');
     const material = new Uint8Array(secretBytes.length + label.length);
-    material.set(secretBytes, 0); material.set(label, secretBytes.length);
+    material.set(secretBytes, 0);
+    material.set(label, secretBytes.length);
     const mkRaw = await crypto.subtle.digest('SHA-256', material);
     const mk = await crypto.subtle.importKey('raw', mkRaw, 'AES-GCM', false, ['encrypt']);
-    const nonce = new Uint8Array(12); crypto.getRandomValues(nonce);
-    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, mk, plaintextBytes));
-    const blob = new Uint8Array(12 + ct.length); blob.set(nonce, 0); blob.set(ct, 12);
+    const nonce = new Uint8Array(12);
+    crypto.getRandomValues(nonce);
+    const ctBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, mk, plaintextBytes);
+    const ct = new Uint8Array(ctBuf);
+    const blob = new Uint8Array(12 + ct.length);
+    blob.set(nonce, 0);
+    blob.set(ct, 12);
     return bytesToB64url(blob);
   }
   // Decrypt the trust blob from /rmeta — verbatim from share.html's decryptMeta.
