@@ -108,15 +108,29 @@ pub struct DestroyPlan {
 
 /// The fingerprint that pins a plan to the target it was resolved against and
 /// the change set it intends:
-/// `hex(SHA-256(account ‖ region ‖ tier ‖ bucket ‖ for each action, sorted by
-/// id: id ‖ verb))`.
+/// `hex(SHA-256(account ‖ NUL ‖ region ‖ NUL ‖ tier ‖ NUL ‖ bucket ‖ for each
+/// action, sorted by id: NUL ‖ id ‖ NUL ‖ verb))`.
+///
+/// Every hashed segment is NUL-delimited (`\0`) so field boundaries can't
+/// collide — without a delimiter, `("a", "bc")` and `("ab", "c")` would
+/// concatenate to the same bytes, and (the load-bearing case) actions
+/// `[(id="bar", Update), (id="foo", Create)]` would hash identically to a
+/// single action `(id="barupdatefoo", Create)`. `id`s come from free-form AWS
+/// ARNs/names (Task 2+), so that collision is reachable in practice, and this
+/// fingerprint is exactly what `apply` uses to refuse drift — an undetected
+/// collision would let a drifted action set pass. AWS account ids, regions,
+/// bucket names, and ARNs are all constrained to printable ASCII and never
+/// contain NUL, so `\0` is an unambiguous separator here.
 ///
 /// Sorting by `id` first makes the result independent of the order actions
 /// were pushed in — a resolver that walks resources in a different sequence
 /// (or a different tier's action count) still fingerprints the same intended
-/// change set identically. Not a security boundary (see module docs) — a
-/// guard so `apply` on a stale or mismatched plan fails closed instead of
-/// mutating a target other than the one that was confirmed.
+/// change set identically. This assumes `id`s are unique within one plan's
+/// actions (true for real plans — each action targets one concrete resource);
+/// `plan_provision` (Task 2) should uphold that when it builds the action
+/// vector. Not a security boundary otherwise (see module docs) — a guard so
+/// `apply` on a stale or mismatched plan fails closed instead of mutating a
+/// target other than the one that was confirmed.
 pub fn fingerprint(
     account: &str,
     region: &str,
@@ -129,11 +143,16 @@ pub fn fingerprint(
 
     let mut h = Sha256::new();
     h.update(account.as_bytes());
+    h.update(b"\0");
     h.update(region.as_bytes());
+    h.update(b"\0");
     h.update(tier.tag().as_bytes());
+    h.update(b"\0");
     h.update(bucket.as_bytes());
     for action in sorted {
+        h.update(b"\0");
         h.update(action.id.as_bytes());
+        h.update(b"\0");
         h.update(action.verb.tag().as_bytes());
     }
     hex_lower(&h.finalize())
@@ -391,5 +410,35 @@ mod tests {
             hex_lower(&h),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn fingerprint_does_not_collide_across_the_account_region_boundary() {
+        // Without a delimiter, "a"‖"bc" and "ab"‖"c" would concatenate to the
+        // same bytes ("abc"). Both hash the same tier/bucket/actions so only
+        // the account/region split differs.
+        let a = fingerprint("a", "bc", Tier::Full, "d", &[]);
+        let b = fingerprint("ab", "c", Tier::Full, "d", &[]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn fingerprint_does_not_collide_across_action_boundaries() {
+        // The load-bearing case: two actions [(id="bar", Update), (id="foo",
+        // Create)] must not hash the same as one action with an id that
+        // happens to swallow the neighboring id + verb tag
+        // ("barupdatefoo", Create). `id`s come from free-form AWS ARNs/names
+        // (Task 2+), so this is reachable, and `apply` uses this exact
+        // fingerprint to refuse drift — an undetected collision here would
+        // let a drifted action set through undetected.
+        let two_actions = vec![
+            action("dynamodb", "bar", Verb::Update),
+            action("s3", "foo", Verb::Create),
+        ];
+        let one_action = vec![action("s3", "barupdatefoo", Verb::Create)];
+
+        let a = fingerprint("123456789012", "us-east-1", Tier::Full, "d", &two_actions);
+        let b = fingerprint("123456789012", "us-east-1", Tier::Full, "d", &one_action);
+        assert_ne!(a, b);
     }
 }
