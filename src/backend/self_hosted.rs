@@ -260,6 +260,11 @@ impl SelfHosted {
     /// gate's `/up` + `/done`). Full tier only: a request needs the gate +
     /// table the simple tier doesn't have.
     pub fn create_request(&self, req: CreateRequest, p: &dyn Progress) -> Result<NewRequest> {
+        // Caller-input shape checks first — pure, no I/O — so a bad budget or
+        // PIN never costs a network round trip (see `src/policy.rs`).
+        crate::policy::validate_uploads(req.uploads)?;
+        crate::policy::validate_pin(req.pin.as_deref())?;
+
         if !self.cfg.is_full() {
             return Err(Error::Config(
                 "dove request needs the full tier (a gate + DynamoDB table) — provision it \
@@ -570,6 +575,10 @@ impl SelfHosted {
 
 impl Transfer for SelfHosted {
     fn share(&self, req: ShareRequest, progress: &dyn Progress) -> Result<Share> {
+        // Caller-input shape check first — pure, no I/O — so a malformed PIN
+        // never costs a network round trip (see `src/policy.rs`).
+        crate::policy::validate_pin(req.pin.as_deref())?;
+
         if req.pin.is_some() && !self.cfg.is_full() {
             return Err(Error::Config(
                 "--pin is a full-tier feature: it's checked at the gate, which the simple tier \
@@ -1492,6 +1501,128 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Config(_)));
         assert!(err.to_string().contains("full tier"), "{err}");
+    }
+
+    /// CORE-001: `uploads != 1` must fail before DynamoDB or S3. Proven
+    /// structurally — this config isn't even full tier, so if the guard
+    /// didn't run first the *next* check hit would be the full-tier error,
+    /// not this one. `uploads == 1` passing this guard and reaching the
+    /// full-tier check instead is already covered by
+    /// `create_request_requires_full_tier` above.
+    #[test]
+    fn create_request_rejects_upload_budgets_other_than_one() {
+        let cfg = SelfHostedConfig {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            profile: None,
+            endpoint: None,
+            table: None,
+            gate_url: None, // not full tier
+            distribution_id: None,
+        };
+        let backend = Backend::self_hosted("default", &cfg).unwrap();
+        let sh = SelfHosted::from_backend(&backend).unwrap();
+
+        for bad in [0u32, 2, 5] {
+            let err = sh
+                .create_request(
+                    CreateRequest {
+                        description: "invoice".into(),
+                        from: None,
+                        message: None,
+                        pin: None,
+                        expires: Duration::from_secs(86_400),
+                        uploads: bad,
+                    },
+                    &crate::progress::Silent,
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{bad}: {err:?}");
+            assert!(
+                err.to_string().contains("budget"),
+                "expected the upload-budget error (not the full-tier error) for {bad}, got: {err}"
+            );
+        }
+    }
+
+    /// CORE-001: an invalid request PIN must fail before DynamoDB or S3 —
+    /// proven the same structural way as the uploads guard above.
+    #[test]
+    fn create_request_rejects_invalid_pin_before_full_tier_check() {
+        let cfg = SelfHostedConfig {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            profile: None,
+            endpoint: None,
+            table: None,
+            gate_url: None, // not full tier
+            distribution_id: None,
+        };
+        let backend = Backend::self_hosted("default", &cfg).unwrap();
+        let sh = SelfHosted::from_backend(&backend).unwrap();
+
+        for bad_pin in ["123", "1234567", "12a4", ""] {
+            let err = sh
+                .create_request(
+                    CreateRequest {
+                        description: "invoice".into(),
+                        from: None,
+                        message: None,
+                        pin: Some(bad_pin.to_string()),
+                        expires: Duration::from_secs(86_400),
+                        uploads: 1,
+                    },
+                    &crate::progress::Silent,
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{bad_pin:?}: {err:?}");
+            assert!(
+                err.to_string().contains("PIN"),
+                "expected the PIN error (not the full-tier error) for {bad_pin:?}, got: {err}"
+            );
+        }
+    }
+
+    /// CORE-001: `ShareRequest.pin` gets the same shared validation as the
+    /// request path, and it runs before the (pre-existing) full-tier check —
+    /// proven the same structural way: this config isn't full tier, so a
+    /// tier-check failure here would mean the PIN guard never ran.
+    #[test]
+    fn share_rejects_invalid_pin_before_the_full_tier_check() {
+        let cfg = SelfHostedConfig {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            profile: None,
+            endpoint: None,
+            table: None,
+            gate_url: None, // not full tier
+            distribution_id: None,
+        };
+        let backend = Backend::self_hosted("default", &cfg).unwrap();
+        let sh = SelfHosted::from_backend(&backend).unwrap();
+
+        // `Share` isn't `Debug` (nothing else has needed it to be), so this
+        // matches manually instead of `.unwrap_err()`.
+        let result = sh.share(
+            ShareRequest {
+                // Never opened: the PIN guard rejects before the path is
+                // even read.
+                path: PathBuf::from("/nonexistent/dove-core-test-fixture.txt"),
+                expires: Duration::from_secs(3600),
+                encrypt: false,
+                downloads: None,
+                pin: Some("12".into()), // too short
+                from: None,
+                message: None,
+            },
+            &crate::progress::Silent,
+        );
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("expected the PIN guard to reject a too-short PIN"),
+        };
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains("PIN"), "{err}");
     }
 
     #[test]

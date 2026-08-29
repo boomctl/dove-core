@@ -134,6 +134,16 @@ and `received` is terminal (`/up` refuses once `s3_key` is set). Multi-file is
 out of scope (see below): sharing one key across uploaders would let them read
 each other's uploads, so it needs its own key handling.
 
+`SelfHosted::create_request` (`src/backend/self_hosted.rs`) enforces this at the
+core boundary: `crate::policy::validate_uploads` (`src/policy.rs`) rejects any
+`CreateRequest.uploads != 1` with a typed `Error::Config`, before any DynamoDB
+call, so a caller can't ask for a budget the object/state model doesn't back.
+The same module's `validate_pin` rejects a `pin` that isn't 4-6 ASCII digits —
+the shape `assets/request.html`/`assets/share.html` enforce with
+`pattern="[0-9]{4,6}"` — for both `create_request` and `share`/`share_full`, so
+a Rust-minted PIN and a browser-typed PIN always agree on what's valid. `None`
+(no PIN) is always accepted by both.
+
 ## The browser page
 
 `assets/request.html` (built from dove-site's `RequestSurface`, embedded in the
