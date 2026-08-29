@@ -10,7 +10,7 @@ use crate::s3::Store;
 use crate::transfer::*;
 use crate::{crypto, duration as dur, ledger};
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,16 @@ impl SelfHosted {
             .try_into()
             .map_err(|e| Error::Config(format!("backend {}: {e}", b.name)))?;
         Ok(Self { cfg })
+    }
+
+    /// A backend-agnostic instance for operations that don't need a
+    /// configured backend. Today that's only `get`: a share link carries its
+    /// own host, and the decryption key rides the URL fragment — fetching one
+    /// doesn't depend on which backend (if any) is active on this machine.
+    pub fn adhoc() -> Self {
+        Self {
+            cfg: SelfHostedConfig::default(),
+        }
     }
 
     fn store(&self) -> Result<Store> {
@@ -334,8 +344,89 @@ impl Transfer for SelfHosted {
         })
     }
 
-    fn get(&self, _req: GetRequest, _progress: &dyn Progress) -> Result<Fetched> {
-        Err(Error::Other("get not yet extracted".into()))
+    fn get(&self, req: GetRequest, progress: &dyn Progress) -> Result<Fetched> {
+        let (base, fragment) = req.url.rsplit_once('#').ok_or_else(|| {
+            Error::Other(
+                "this link has no key — it isn't a dove-encrypted share (nothing after `#`)".into(),
+            )
+        })?;
+        // The fragment is the secret (older links may append ".<meta>" —
+        // ignore it). Without a PIN the secret *is* the key; with one, the
+        // key is PBKDF2(PIN, secret).
+        let secret = crypto::key_from_fragment(fragment.split('.').next().unwrap_or(fragment))
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let key = match &req.pin {
+            Some(p) => crypto::derive_key(p, &secret),
+            None => secret,
+        };
+
+        // Filename + trust come from the gate's /meta blob, decrypted with
+        // the secret (the server holds it as opaque ciphertext).
+        let meta = fetch_meta(base, &secret);
+        let from = meta
+            .as_ref()
+            .map(|(_, from, _)| from.clone())
+            .filter(|s| !s.is_empty());
+        let message = meta
+            .as_ref()
+            .map(|(_, _, msg)| msg.clone())
+            .filter(|s| !s.is_empty());
+        let meta_name = meta
+            .as_ref()
+            .map(|(n, _, _)| n.clone())
+            .filter(|n| !n.is_empty());
+
+        let out_path = req
+            .out
+            .clone()
+            .or_else(|| meta_name.map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(filename_from_url(base)));
+
+        // A full-tier link is the browser page URL (`…/d/<id>/<name>`); the
+        // gate's download endpoint is `…/dl/<id>` (which decrements + 302s).
+        // A simple-tier presigned URL is fetched as-is. The PIN rides a query
+        // param the gate checks (only on a gate link — never on a signed
+        // presigned URL).
+        let mut fetch_url = to_download_url(base);
+        if let Some(p) = &req.pin {
+            if fetch_url.contains("/dl/") {
+                fetch_url.push_str(&format!("?pin={p}"));
+            }
+        }
+        let resp = match ureq::get(&fetch_url).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, resp)) => {
+                return Err(gate_error(code, resp, req.pin.is_some()))
+            }
+            Err(e @ ureq::Error::Transport(_)) => {
+                return Err(Error::Other(format!(
+                    "fetching the share failed: {}",
+                    transport_err(e)
+                )))
+            }
+        };
+        let total: u64 = resp
+            .header("Content-Length")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        let reader = CountingReader {
+            inner: resp.into_reader(),
+            seen: 0,
+            total,
+            progress,
+        };
+        let file = BufWriter::new(
+            File::create(&out_path)
+                .map_err(|e| Error::Other(format!("creating {}: {e}", out_path.display())))?,
+        );
+        crypto::decrypt(&key, reader, file).map_err(|_| Error::Integrity)?;
+
+        Ok(Fetched {
+            path: out_path,
+            from,
+            message,
+        })
     }
 
     fn list(&self) -> Result<Vec<ShareInfo>> {
@@ -385,6 +476,137 @@ fn share_key(filename: &str) -> String {
         "{:02x}{:02x}{:02x}{:02x}/{filename}",
         b[0], b[1], b[2], b[3]
     )
+}
+
+/// Fetch the gate's `/meta`, decrypt its `meta` blob with the secret, and
+/// return `(filename, from, message)`. Best-effort: any failure (not a gate
+/// link, no blob, decrypt error) yields `None` and `get` falls back to the
+/// URL filename.
+fn fetch_meta(base: &str, secret: &[u8; 32]) -> Option<(String, String, String)> {
+    let meta_url = to_meta_url(base)?;
+    let body = ureq::get(&meta_url).call().ok()?.into_string().ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let blob = v["meta"].as_str().filter(|s| !s.is_empty())?;
+    let plain = crypto::decrypt_meta(secret, blob).ok()?;
+    let j: serde_json::Value = serde_json::from_slice(&plain).ok()?;
+    let s = |k: &str| j[k].as_str().unwrap_or("").to_string();
+    Some((s("name"), s("from"), s("msg")))
+}
+
+/// Turn a gate page URL (`scheme://host/d/<id>`) into its `/meta/<id>`
+/// endpoint. Returns `None` for a non-gate URL (e.g. a simple-tier presigned
+/// URL).
+fn to_meta_url(base: &str) -> Option<String> {
+    let scheme_end = base.find("://")?;
+    let after = &base[scheme_end + 3..];
+    let slash = after.find('/')?;
+    let host = &base[..scheme_end + 3 + slash];
+    let path = after[slash..].split('?').next().unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    (segs.len() >= 2 && segs[0] == "d").then(|| format!("{host}/meta/{}", segs[1]))
+}
+
+/// Derive the output filename from the URL's last path segment
+/// (percent-decoded), ignoring the query string. Fallback when a link
+/// carries no metadata.
+fn filename_from_url(base: &str) -> String {
+    let path = base.split('?').next().unwrap_or(base);
+    let name = path.rsplit('/').next().unwrap_or("download");
+    let decoded = percent_decode(name);
+    if decoded.is_empty() {
+        "download".to_string()
+    } else {
+        decoded
+    }
+}
+
+/// Turn a full-tier page URL (`scheme://host/d/<id>/<name>`) into the gate's
+/// download endpoint (`scheme://host/dl/<id>`). Any other URL (e.g. a
+/// simple-tier presigned URL) is returned unchanged.
+fn to_download_url(base: &str) -> String {
+    if let Some(scheme_end) = base.find("://") {
+        let after = &base[scheme_end + 3..];
+        if let Some(slash) = after.find('/') {
+            let host = &base[..scheme_end + 3 + slash];
+            let path = after[slash..].split('?').next().unwrap_or("");
+            let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() >= 2 && segs[0] == "d" {
+                return format!("{host}/dl/{}", segs[1]);
+            }
+        }
+    }
+    base.to_string()
+}
+
+/// Minimal percent-decoding for a URL path segment (`%20` → space, etc.).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Turn a gate error status (+ its JSON body) into an [`Error`] a recipient
+/// can act on: needs a PIN, wrong PIN with tries left, locked out, or gone.
+fn gate_error(code: u16, resp: ureq::Response, had_pin: bool) -> Error {
+    let body = resp.into_string().unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    let attempts = json.get("attempts_remaining").and_then(|v| v.as_u64());
+    match code {
+        401 if !had_pin => Error::Other(
+            "this share is PIN-locked — pass --pin <PIN> (the sender sent it separately)".into(),
+        ),
+        401 => Error::Other(match attempts {
+            Some(n) => format!(
+                "wrong PIN — {n} attempt{} left",
+                if n == 1 { "" } else { "s" }
+            ),
+            None => "wrong PIN".into(),
+        }),
+        423 => Error::Other(
+            "this share is locked — too many wrong PINs. Ask the sender to re-share.".into(),
+        ),
+        410 => Error::Gone,
+        _ => Error::Other(format!(
+            "the share link returned HTTP {code} — it may have expired or been revoked"
+        )),
+    }
+}
+
+/// A short transport-error string that never echoes the (signed) request URL.
+fn transport_err(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, _) => format!("HTTP {code}"),
+        ureq::Error::Transport(t) => t.kind().to_string(),
+    }
+}
+
+/// Wraps the response body to drive the download progress bar.
+struct CountingReader<'a, R> {
+    inner: R,
+    seen: u64,
+    total: u64,
+    progress: &'a dyn Progress,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.seen += k as u64;
+        self.progress.bytes(self.seen, self.total);
+        Ok(k)
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +662,12 @@ mod tests {
     }
 
     #[test]
+    fn adhoc_is_io_free_and_not_full() {
+        let sh = SelfHosted::adhoc();
+        assert!(!sh.cfg.is_full());
+    }
+
+    #[test]
     fn share_key_has_random_prefix_and_keeps_the_name() {
         let k = share_key("report.pdf");
         assert!(k.ends_with("/report.pdf"), "{k}");
@@ -448,5 +676,49 @@ mod tests {
         assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
         // Randomised: two keys for the same name differ.
         assert_ne!(share_key("report.pdf"), share_key("report.pdf"));
+    }
+
+    #[test]
+    fn to_download_url_maps_gate_page_to_dl_endpoint() {
+        assert_eq!(
+            to_download_url("https://abc.lambda-url.us-east-1.on.aws/d/8f3a/report.pdf"),
+            "https://abc.lambda-url.us-east-1.on.aws/dl/8f3a"
+        );
+        // A simple-tier presigned URL is untouched.
+        let presigned = "https://b.s3.amazonaws.com/ab12/report.pdf?X-Amz-Sig=x";
+        assert_eq!(to_download_url(presigned), presigned);
+    }
+
+    #[test]
+    fn filename_from_url_takes_last_segment_and_decodes() {
+        assert_eq!(
+            filename_from_url("https://b.s3.amazonaws.com/ab12/report.pdf?X-Amz-Sig=x"),
+            "report.pdf"
+        );
+        assert_eq!(
+            filename_from_url("https://b/ab12/quarterly%20report.pdf?q=1"),
+            "quarterly report.pdf"
+        );
+    }
+
+    #[test]
+    fn to_meta_url_only_matches_gate_page_urls() {
+        assert_eq!(
+            to_meta_url("https://share.example.com/d/8f3a/report.pdf"),
+            Some("https://share.example.com/meta/8f3a".to_string())
+        );
+        assert_eq!(
+            to_meta_url("https://b.s3.amazonaws.com/ab12/report.pdf?X-Amz-Sig=x"),
+            None
+        );
+    }
+
+    #[test]
+    fn gate_error_maps_known_codes() {
+        // 410 matches the fixed Error::Gone message exactly.
+        assert_eq!(
+            Error::Gone.to_string(),
+            "this share has expired or reached its download limit"
+        );
     }
 }

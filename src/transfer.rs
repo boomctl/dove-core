@@ -34,11 +34,13 @@ pub struct GetRequest {
     pub pin: Option<String>,
 }
 
-/// The result of a successful fetch: where the file landed, and who sent it
-/// (if the sender attached a `from`).
+/// The result of a successful fetch: where the file landed, and the trust
+/// metadata the sender attached (if any) — their name and a short message,
+/// decrypted from the gate's `/meta` blob with the fragment secret.
 pub struct Fetched {
     pub path: PathBuf,
     pub from: Option<String>,
+    pub message: Option<String>,
 }
 
 /// One entry in `dove ls` — enough to identify and describe a live share
