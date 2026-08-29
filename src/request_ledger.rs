@@ -24,32 +24,54 @@ pub struct RequestRecord {
 
 /// Record (or replace) a request in the local ledger.
 pub fn record(rec: RequestRecord) -> Result<()> {
-    let path = requests_path()?;
-    let mut all = load_from(&path).unwrap_or_default();
-    all.retain(|r| r.id != rec.id);
-    all.push(rec);
-    save_to(&path, &all)
+    record_at(&requests_path()?, rec)
 }
 
 /// All requests this machine created — what `dove requests` shows.
 pub fn all() -> Vec<RequestRecord> {
     requests_path()
         .ok()
-        .and_then(|p| load_from(&p).ok())
+        .map(|p| all_from(&p))
         .unwrap_or_default()
 }
 
 /// One request by id, if this machine created it — `dove requests get`.
 pub fn get(id: &str) -> Option<RequestRecord> {
-    all().into_iter().find(|r| r.id == id)
+    requests_path().ok().and_then(|p| get_from(&p, id))
 }
 
 /// Drop a request from the ledger.
 pub fn remove(id: &str) -> Result<()> {
-    let path = requests_path()?;
-    let mut all = load_from(&path).unwrap_or_default();
+    remove_at(&requests_path()?, id)
+}
+
+/// Record (or replace, by id) a request at a specific ledger path. The
+/// path-injectable core of [`record`] — kept separate so tests can drive it
+/// against a temp file without touching `$HOME`/`$XDG_CONFIG_HOME`.
+fn record_at(path: &Path, rec: RequestRecord) -> Result<()> {
+    let mut all = load_from(path).unwrap_or_default();
+    all.retain(|r| r.id != rec.id);
+    all.push(rec);
+    save_to(path, &all)
+}
+
+/// All records at a specific ledger path. The path-injectable core of [`all`].
+fn all_from(path: &Path) -> Vec<RequestRecord> {
+    load_from(path).unwrap_or_default()
+}
+
+/// One record by id at a specific ledger path. The path-injectable core of
+/// [`get`].
+fn get_from(path: &Path, id: &str) -> Option<RequestRecord> {
+    all_from(path).into_iter().find(|r| r.id == id)
+}
+
+/// Drop a record by id at a specific ledger path. The path-injectable core of
+/// [`remove`].
+fn remove_at(path: &Path, id: &str) -> Result<()> {
+    let mut all = load_from(path).unwrap_or_default();
     all.retain(|r| r.id != id);
-    save_to(&path, &all)
+    save_to(path, &all)
 }
 
 fn load_from(path: &Path) -> Result<Vec<RequestRecord>> {
@@ -93,14 +115,14 @@ fn requests_path() -> Result<PathBuf> {
 mod tests {
     use super::*;
 
-    /// Drives `load_from`/`save_to` directly against a unique temp path so
-    /// the test is deterministic and parallel-safe: no `HOME`/`XDG_CONFIG_HOME`
-    /// mutation, no shared real ledger file. The record/all/get/remove logic
-    /// exercised here (dedup-by-id on write, filter-by-id on remove) is the
-    /// exact logic those public functions run — they just resolve the path
-    /// from the environment instead of a test-supplied one.
+    /// Drives `record_at`/`all_from`/`get_from`/`remove_at` — the exact
+    /// path-injectable helpers the public `record`/`all`/`get`/`remove`
+    /// delegate to — against a unique temp path. Deterministic and
+    /// parallel-safe: no `HOME`/`XDG_CONFIG_HOME` mutation, no shared real
+    /// ledger file, and no reimplementation of the dedup/filter logic that
+    /// would let this test drift out of sync with production.
     #[test]
-    fn round_trips_records_through_load_and_save() {
+    fn round_trips_records_through_the_public_api_paths() {
         let dir = std::env::temp_dir().join(format!("dove-req-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("requests.json");
@@ -118,35 +140,40 @@ mod tests {
             created_at: 2_000,
         };
 
-        // record two (dedup-by-id, like `record()`)
-        let mut recorded = load_from(&path).unwrap();
-        assert!(recorded.is_empty(), "fresh ledger starts empty");
-        recorded.retain(|r| r.id != a.id);
-        recorded.push(a.clone());
-        save_to(&path, &recorded).unwrap();
+        assert!(all_from(&path).is_empty(), "fresh ledger starts empty");
 
-        let mut recorded = load_from(&path).unwrap();
-        recorded.retain(|r| r.id != b.id);
-        recorded.push(b.clone());
-        save_to(&path, &recorded).unwrap();
+        // record two, via the same `record_at` the public `record()` calls
+        record_at(&path, a.clone()).unwrap();
+        record_at(&path, b.clone()).unwrap();
 
-        // all() returns both
-        let everything = load_from(&path).unwrap();
+        // all_from() returns both
+        let everything = all_from(&path);
         assert_eq!(everything.len(), 2);
 
-        // get(id) returns the right one, including the fragment
-        let got_a = everything.iter().find(|r| r.id == a.id).unwrap();
+        // get_from(id) returns the right one, including the fragment
+        let got_a = get_from(&path, &a.id).unwrap();
         assert_eq!(got_a.fragment, "deadbeef");
         assert_eq!(got_a.description, "invoice");
         assert_eq!(got_a.created_at, 1_000);
-        let got_b = everything.iter().find(|r| r.id == b.id).unwrap();
+        let got_b = get_from(&path, &b.id).unwrap();
         assert_eq!(got_b.fragment, "cafebabe");
+        assert!(get_from(&path, "no-such-id").is_none());
 
-        // remove drops one
-        let mut remaining = load_from(&path).unwrap();
-        remaining.retain(|r| r.id != a.id);
-        save_to(&path, &remaining).unwrap();
-        let remaining = load_from(&path).unwrap();
+        // recording again with the same id replaces rather than duplicates
+        let a_revised = RequestRecord {
+            description: "invoice (revised)".into(),
+            ..a.clone()
+        };
+        record_at(&path, a_revised).unwrap();
+        assert_eq!(all_from(&path).len(), 2, "same id replaces, not appends");
+        assert_eq!(
+            get_from(&path, &a.id).unwrap().description,
+            "invoice (revised)"
+        );
+
+        // remove_at drops one
+        remove_at(&path, &a.id).unwrap();
+        let remaining = all_from(&path);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, b.id);
 
