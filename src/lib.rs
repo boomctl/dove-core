@@ -6,4 +6,4 @@
 //! drive the exact same logic, and a future cloud backend plugs in behind the same
 //! `Transfer` seam.
 //!
-//! Being extracted from the CLI per `dove-app/docs/dove-core-design.md`.
+//! Being extracted from the CLI per [`docs/DESIGN.md`](../docs/DESIGN.md).

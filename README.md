@@ -11,7 +11,7 @@ the same code, and additional backends (e.g. a hosted cloud) plug in behind one
 `Transfer` seam.
 
 This crate is being extracted from the CLI. The design is written up in
-`dove-app/docs/dove-core-design.md`.
+[docs/DESIGN.md](docs/DESIGN.md).
 
 ## License
 
