@@ -88,6 +88,28 @@ pub fn provision_full(
         existing_dist.as_deref(),
         progress,
     )?;
+
+    // Upgrade the scoped signing user so `dove share` can register a share's
+    // policy row in DynamoDB with its own key — no operator credentials at share
+    // time. Provisioning is the only step that still needs the operator profile.
+    progress.step("scoped key · gate write");
+    let scoped = share_policy_full(&bucket, &args.region, &account, &infra.table);
+    aws_ok(
+        profile.as_deref(),
+        &[
+            "iam",
+            "put-user-policy",
+            "--user-name",
+            &bucket,
+            "--policy-name",
+            "dove-share",
+            "--policy-document",
+            &scoped,
+        ],
+        &[],
+    )?;
+    progress.done("scoped key · gate write");
+
     // If a custom domain was already added (`dove domain add`), keep it — don't
     // revert to the *.cloudfront.net URL on a re-provision.
     let gate_url = match prior_gate_url {
@@ -648,6 +670,16 @@ pub fn share_policy(bucket: &str) -> String {
     )
 }
 
+/// The full-tier signing policy: everything `share_policy` grants, plus
+/// `dynamodb:PutItem` on the gate table — so `dove share` registers a share's
+/// access policy with its own scoped key, never the operator's credentials.
+/// (Provisioning still uses the operator profile; that's the rare, gated part.)
+pub fn share_policy_full(bucket: &str, region: &str, account: &str, table: &str) -> String {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::{bucket}/*"}},{{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::{bucket}"}},{{"Effect":"Allow","Action":"dynamodb:PutItem","Resource":"arn:aws:dynamodb:{region}:{account}:table/{table}"}}]}}"#
+    )
+}
+
 /// Extract `(AccessKeyId, SecretAccessKey)` from `iam create-access-key` JSON.
 pub fn parse_access_key(json_bytes: &[u8]) -> Result<(String, String)> {
     let json: serde_json::Value =
@@ -713,6 +745,18 @@ mod tests {
         assert!(p.contains("arn:aws:s3:::dove-shares-123/*"));
         assert!(p.contains("arn:aws:s3:::dove-shares-123\""));
         // No account-wide grant.
+        assert!(!p.contains("\"Resource\":\"*\""));
+    }
+
+    #[test]
+    fn share_policy_full_adds_dynamodb_putitem_scoped_to_the_table() {
+        let p = share_policy_full("dove-shares-123", "us-east-1", "123", "dove-shares-123");
+        assert!(p.contains("s3:PutObject")); // still grants everything share_policy does
+        assert!(p.contains("s3:ListBucket"));
+        assert!(p.contains("dynamodb:PutItem")); // so `dove share` writes the policy row itself
+        assert!(p.contains("arn:aws:dynamodb:us-east-1:123:table/dove-shares-123"));
+        // Still least-privilege: PutItem only, on the one table, no account-wide grant.
+        assert!(!p.contains("dynamodb:*"));
         assert!(!p.contains("\"Resource\":\"*\""));
     }
 

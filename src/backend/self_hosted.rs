@@ -184,8 +184,9 @@ impl SelfHosted {
         })
     }
 
-    /// Write the share's policy row to DynamoDB via the AWS CLI (operator
-    /// profile).
+    /// Write the share's policy row to DynamoDB using the **scoped IAM key**
+    /// (which `provision` grants `dynamodb:PutItem`) — never the operator
+    /// profile, so `dove share` needs no elevated credentials.
     #[allow(clippy::too_many_arguments)]
     fn put_policy_item(
         &self,
@@ -223,10 +224,12 @@ impl SelfHosted {
             item["pin_attempts"] = serde_json::json!({"N": "0"});
         }
         let item = item.to_string();
+        let secrets = crate::secrets::Secrets::load()
+            .map_err(|e| Error::Config(format!("loading scoped credentials: {e}")))?;
         let mut cmd = Command::new("aws");
-        if let Some(p) = &self.cfg.profile {
-            cmd.args(["--profile", p]);
-        }
+        cmd.env("AWS_ACCESS_KEY_ID", &secrets.access_key_id)
+            .env("AWS_SECRET_ACCESS_KEY", &secrets.secret_access_key)
+            .env("AWS_DEFAULT_REGION", &self.cfg.region);
         cmd.args([
             "dynamodb",
             "put-item",
