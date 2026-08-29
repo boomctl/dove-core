@@ -9,11 +9,17 @@ use crate::progress::Progress;
 use crate::s3::Store;
 use crate::transfer::*;
 use crate::{crypto, duration as dur, ledger};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The full-tier gate's on/off state, as reported by `dove gate status`.
+pub struct GateState {
+    pub enabled: bool,
+}
 
 pub struct SelfHosted {
     cfg: SelfHostedConfig,
@@ -239,6 +245,87 @@ impl SelfHosted {
         }
         Ok(())
     }
+
+    /// Disable the full-tier gate: reserved concurrency 0, so every request
+    /// fails fast at no cost — the same lever the cost breaker pulls
+    /// automatically on a flood. Non-interactive; no terminal output (the
+    /// caller renders the result).
+    pub fn gate_disable(&self) -> Result<()> {
+        let (profile, function) = self.gate_function()?;
+        run_aws(
+            profile.as_deref(),
+            &[
+                "lambda",
+                "put-function-concurrency",
+                "--function-name",
+                &function,
+                "--reserved-concurrent-executions",
+                "0",
+            ],
+        )
+    }
+
+    /// Re-enable the gate (remove the reserved-concurrency override).
+    pub fn gate_enable(&self) -> Result<()> {
+        let (profile, function) = self.gate_function()?;
+        run_aws(
+            profile.as_deref(),
+            &[
+                "lambda",
+                "delete-function-concurrency",
+                "--function-name",
+                &function,
+            ],
+        )
+    }
+
+    /// Whether the gate is currently enabled (reserved concurrency isn't 0).
+    pub fn gate_status(&self) -> Result<GateState> {
+        let (profile, function) = self.gate_function()?;
+        let out = aws_cmd(
+            profile.as_deref(),
+            &[
+                "lambda",
+                "get-function-concurrency",
+                "--function-name",
+                &function,
+                "--output",
+                "json",
+            ],
+        )?;
+        Ok(GateState {
+            enabled: gate_enabled(&out.stdout),
+        })
+    }
+
+    /// The gate Lambda's `(profile, function name)` from the config + AWS
+    /// identity — `dove-gate-<account>`, the name `provision full` gives it.
+    fn gate_function(&self) -> Result<(Option<String>, String)> {
+        if !self.cfg.is_full() {
+            return Err(Error::Other(
+                "this config has no gate — it isn't full tier (`dove provision full`)".into(),
+            ));
+        }
+        let out = aws_cmd(
+            self.cfg.profile.as_deref(),
+            &[
+                "sts",
+                "get-caller-identity",
+                "--query",
+                "Account",
+                "--output",
+                "text",
+            ],
+        )?;
+        if !out.status.success() {
+            return Err(Error::Aws(format!(
+                "resolving the AWS account: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let account = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((self.cfg.profile.clone(), format!("dove-gate-{account}")))
+    }
 }
 
 impl Transfer for SelfHosted {
@@ -439,12 +526,35 @@ impl Transfer for SelfHosted {
         })
     }
 
+    /// The shares currently in the bucket. Full-tier shares are listed by id
+    /// only: their filenames are end-to-end encrypted in the link, so the
+    /// server (and therefore this) genuinely doesn't have them — the local
+    /// ledger fills in what it can.
     fn list(&self) -> Result<Vec<ShareInfo>> {
-        Err(Error::Other("list not yet extracted".into()))
+        let store = self.store()?;
+        let keys = store.list("").map_err(|e| Error::Aws(e.to_string()))?;
+        let records: HashMap<String, ledger::ShareRecord> = ledger::load()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        Ok(keys.iter().map(|k| share_info(k, &records)).collect())
     }
 
-    fn revoke(&self, _id: &str) -> Result<()> {
-        Err(Error::Other("revoke not yet extracted".into()))
+    /// Delete a share early, so its link 404s (it would have been reaped by
+    /// the lifecycle rule anyway). Handles both name-free full-tier keys
+    /// (`<id>`) and simple-tier keys (`<id>/<name>`).
+    fn revoke(&self, id: &str) -> Result<()> {
+        let store = self.store()?;
+        let keys = store.list(id).map_err(|e| Error::Aws(e.to_string()))?;
+        let key = keys
+            .first()
+            .ok_or_else(|| Error::Other(format!("no share with id {id}")))?;
+        store
+            .delete_object(key)
+            .map_err(|e| Error::Aws(e.to_string()))?;
+        let _ = ledger::remove(id);
+        Ok(())
     }
 
     fn status(&self) -> Result<BackendStatus> {
@@ -475,6 +585,29 @@ fn temp_ct_path() -> PathBuf {
     getrandom::getrandom(&mut b).expect("OS RNG unavailable");
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     std::env::temp_dir().join(format!("dove-{hex}.zip"))
+}
+
+/// Map one S3 listing key (matched against the local ledger) to a
+/// `ShareInfo` — the pure core of `list()`, split out so it's testable
+/// without touching S3. A simple-tier key carries its name in the key itself
+/// (`<id>/<name>`); a full-tier key is name-free, so the name (and expiry), if
+/// known, come from the local ledger entry `share_full` recorded at share time.
+fn share_info(key: &str, records: &HashMap<String, ledger::ShareRecord>) -> ShareInfo {
+    match key.split_once('/') {
+        Some((id, name)) => ShareInfo {
+            id: id.to_string(),
+            filename: Some(name.to_string()),
+            expires_at: records.get(id).map(|r| r.expires_at).unwrap_or(0),
+        },
+        None => {
+            let rec = records.get(key);
+            ShareInfo {
+                id: key.to_string(),
+                filename: rec.map(|r| r.name.clone()),
+                expires_at: rec.map(|r| r.expires_at).unwrap_or(0),
+            }
+        }
+    }
 }
 
 /// A share object key: a random prefix so filenames neither collide nor
@@ -592,6 +725,42 @@ fn gate_error(code: u16, resp: ureq::Response, had_pin: bool) -> Error {
             "the share link returned HTTP {code} — it may have expired or been revoked"
         )),
     }
+}
+
+/// Run an `aws` subcommand for its side effect, erroring unless it exits 0.
+fn run_aws(profile: Option<&str>, args: &[&str]) -> Result<()> {
+    let out = aws_cmd(profile, args)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(Error::Aws(format!(
+        "aws {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
+}
+
+/// Shell out to the `aws` CLI (with `--profile`, if one is configured),
+/// returning its raw output for the caller to interpret.
+fn aws_cmd(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
+    let mut cmd = Command::new("aws");
+    if let Some(p) = profile {
+        cmd.args(["--profile", p]);
+    }
+    cmd.args(args)
+        .output()
+        .map_err(|e| Error::Aws(format!("running aws {}: {e}", args.join(" "))))
+}
+
+/// Whether the gate is enabled, given the raw JSON stdout of `aws lambda
+/// get-function-concurrency`. Reserved concurrency of exactly 0 means
+/// disabled; anything else — including output that doesn't parse — reads as
+/// enabled, the same fallback the CLI used before this was extracted.
+fn gate_enabled(stdout: &[u8]) -> bool {
+    let reserved = serde_json::from_slice::<serde_json::Value>(stdout)
+        .ok()
+        .and_then(|v| v["ReservedConcurrentExecutions"].as_i64());
+    reserved != Some(0)
 }
 
 /// A short transport-error string that never echoes the (signed) request URL.
@@ -729,6 +898,69 @@ mod tests {
         assert_eq!(
             Error::Gone.to_string(),
             "this share has expired or reached its download limit"
+        );
+    }
+
+    #[test]
+    fn share_info_simple_tier_key_carries_its_own_name() {
+        let info = share_info("ab12cd34/report.pdf", &HashMap::new());
+        assert_eq!(info.id, "ab12cd34");
+        assert_eq!(info.filename.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn share_info_full_tier_key_uses_the_ledger() {
+        let mut records = HashMap::new();
+        records.insert(
+            "890ad620f2c0b442".to_string(),
+            ledger::ShareRecord {
+                id: "890ad620f2c0b442".into(),
+                name: "vault.txt".into(),
+                from: None,
+                created_at: 0,
+                expires_at: 1_700_000_000,
+                downloads: 1,
+            },
+        );
+        let info = share_info("890ad620f2c0b442", &records);
+        assert_eq!(info.id, "890ad620f2c0b442");
+        assert_eq!(info.filename.as_deref(), Some("vault.txt"));
+        assert_eq!(info.expires_at, 1_700_000_000);
+    }
+
+    #[test]
+    fn share_info_unknown_full_tier_key_has_no_filename() {
+        let info = share_info("deadbeefdeadbeef", &HashMap::new());
+        assert_eq!(info.id, "deadbeefdeadbeef");
+        assert_eq!(info.filename, None);
+        assert_eq!(info.expires_at, 0);
+    }
+
+    #[test]
+    fn gate_enabled_reads_reserved_concurrency() {
+        assert!(!gate_enabled(br#"{"ReservedConcurrentExecutions": 0}"#));
+        assert!(gate_enabled(br#"{"ReservedConcurrentExecutions": 5}"#));
+        // Unparseable/empty output falls back to "enabled", same as before extraction.
+        assert!(gate_enabled(b""));
+    }
+
+    #[test]
+    fn gate_function_rejects_a_config_with_no_gate() {
+        let cfg = SelfHostedConfig {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            profile: None,
+            endpoint: None,
+            table: None,
+            gate_url: None, // not full tier
+            distribution_id: None,
+        };
+        let backend = Backend::self_hosted("default", &cfg).unwrap();
+        let sh = SelfHosted::from_backend(&backend).unwrap();
+        let err = sh.gate_disable().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "this config has no gate — it isn't full tier (`dove provision full`)"
         );
     }
 }
