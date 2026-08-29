@@ -1,0 +1,19 @@
+[package]
+name = "dove-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "The shared library behind dove — client-side-encrypted, expiring file sharing from a cloud you own."
+repository = "https://github.com/boomctl/dove-core"
+homepage = "https://dove.sh"
+readme = "README.md"
+keywords = ["file-sharing", "encryption", "s3", "ephemeral"]
+categories = ["cryptography"]
+
+[lib]
+name = "dove_core"
+
+[dependencies]
+# Added as the extraction lands, per dove-app/docs/dove-core-design.md.
+
+[dev-dependencies]
