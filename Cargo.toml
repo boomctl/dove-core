@@ -15,5 +15,13 @@ name = "dove_core"
 
 [dependencies]
 # Added as the extraction lands, per dove-app/docs/dove-core-design.md.
+aes-gcm = "0.10"
+anyhow = "1"
+base64 = "0.22"
+getrandom = "0.2"
+hmac = "0.12"
+pbkdf2 = "0.12"
+sha2 = "0.10"
 
 [dev-dependencies]
+serde_json = "1"
