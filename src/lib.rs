@@ -13,9 +13,12 @@ pub mod config;
 pub mod crypto;
 pub mod duration;
 pub mod error;
+pub mod factory;
 pub mod ledger;
 pub mod progress;
 pub mod provision;
 pub mod s3;
 pub mod secrets;
 pub mod transfer;
+
+pub use factory::resolve;

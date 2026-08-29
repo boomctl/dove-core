@@ -61,7 +61,11 @@ pub struct BackendStatus {
 /// revoke what this machine has shared, and report backend status. No
 /// terminal I/O here — progress is reported through `&dyn Progress`, and
 /// results are returned for the caller to render.
-pub trait Transfer {
+///
+/// `Debug` is a supertrait purely so `Box<dyn Transfer>` (what
+/// [`crate::factory::resolve`] returns) can appear in a `Result` that gets
+/// `.unwrap_err()`'d in tests — it carries no runtime meaning of its own.
+pub trait Transfer: std::fmt::Debug {
     fn share(&self, req: ShareRequest, progress: &dyn Progress) -> Result<Share>;
     fn get(&self, req: GetRequest, progress: &dyn Progress) -> Result<Fetched>;
     fn list(&self) -> Result<Vec<ShareInfo>>;

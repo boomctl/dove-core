@@ -21,6 +21,7 @@ pub struct GateState {
     pub enabled: bool,
 }
 
+#[derive(Debug)]
 pub struct SelfHosted {
     cfg: SelfHostedConfig,
 }
