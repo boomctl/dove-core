@@ -1,145 +1,180 @@
-# dove request — design
+# dove request — shipped implementation reference
 
-**Status:** approved design, ready for an implementation plan.
-**Depends on:** the `dove-core` extraction (crypto, the gate, the backend
-registry, the scoped-key model) — see [DESIGN.md](DESIGN.md).
+**Status:** describes what ships in the current source and tests, not a design
+proposal. Where a genuinely future choice is mentioned it is fenced in the final
+section. Reconciled against source per `docs/BUILD_LIST.md` **CORE-000**.
+**Depends on:** the crypto, gate, backend registry, and scoped-key model in
+[DESIGN.md](DESIGN.md).
 
-## Goal
+## What it is
 
-Let someone **request a file** from another person over the same
-encrypt-to-a-link mechanism as sharing — inverted. The requester sends a link
-(plus a PIN, out of band); the other person opens it, sees who's asking and why,
-and uploads a file that is **encrypted on their device** before any bytes leave
-it. Only the requester can decrypt it. The server holds ciphertext and never sees
-the key, the filename, or the trust text — the same guarantees as `share`, with
-the file flowing the other way.
-
-A request is `share` run backwards: **the link's creator is the eventual
-receiver.**
+A **file request** is `share` run backwards: the link's creator is the eventual
+*receiver*. You mint a link (`<gate>/r/<id>#<fragment>`) and a PIN, delivered out
+of band. The other person opens it, sees who's asking and why, picks a file, and
+their browser **encrypts it on their device** before any byte leaves it, then
+uploads the ciphertext. Only you can decrypt it. The gate holds ciphertext and
+enforces how-many/how-long/PIN — it never sees the key, the filename, or the
+content.
 
 ## The container is share's, reused
 
-The uploader's browser writes the exact same chunked AES-256-GCM container
-`share` produces, encrypted with the fragment key (PIN-folded the same way), and
-the filename rides the same encrypted metadata blob. So `dove requests get`
-decrypts an upload with the identical code path `dove get` already uses, and the
-golden-parity fixtures cover both directions. No new crypto.
+The uploader's browser writes the exact chunked AES-256-GCM container
+`crypto::encrypt` produces (`"DOVE"` header, per-file nonce prefix, per-chunk
+counter, counter + terminal flag as AAD), and `dove requests get` decrypts it
+with the identical `crypto::decrypt` path `dove get` uses. Byte-compatibility of
+the browser encryptor with the Rust decryptor is locked by
+`tests/browser_crypto_compat.rs` (a Node-produced fixture the Rust side decrypts,
+plus a drift test asserting the served page's inline crypto equals the canonical
+module). No new crypto, both directions.
 
-## Roles and credentials
+## Crypto model — the request PIN is NOT an encryption factor
 
-- **Requester (you):** creates the request, later collects the upload. Needs no
-  new AWS permissions — the scoped IAM key already has `dynamodb:PutItem` (to
-  write the request row) and `s3:GetObject` (to collect), after the scoped-key
-  change in [DESIGN.md].
-- **Uploader (them):** holds no credentials. Everything they do goes through the
-  gate, which hands them a short-lived presigned **PUT**.
-- **The gate role** gains exactly one permission: `s3:PutObject` on the bucket,
-  so it can presign the uploader's PUT. (It already has DynamoDB
-  GetItem/UpdateItem and S3 GetObject for the download side.)
+This is the one place a request differs from a share, deliberately:
 
-## The gate — a mirror of the download side
+- **Share:** the content key is `derive_key(PIN, fragment_secret)` — the PIN is
+  folded into the key (PBKDF2), so ciphertext past the gate still resists offline
+  PIN brute force.
+- **Request:** the content key is the **raw `fragment_secret`**
+  (`key_from_fragment`). The PIN is **only** the gate's upload-authorization
+  factor (`pin_hash` in the row, checked at `/verify` and `/up`). It is not
+  folded into any key.
 
-New routes alongside the existing `/d`, `/meta`, `/verify`, `/dl`:
+Why: the requester's local ledger keeps only `{id, fragment, description}` — no
+PIN — so `collect_request` must decrypt with the fragment alone. The E2E property
+still holds: the fragment rides the URL fragment and never reaches the gate. The
+trust blob and the filename blob are both `encrypt_meta(fragment_secret, …)`, the
+same as a share's metadata.
 
-- **`GET /r/<id>`** — serve the request (upload) page. No side effect; static and
-  cache-friendly, exactly like `/d`.
-- **`GET /rmeta/<id>`** — the request's policy as JSON, free: the encrypted
-  from/message blob, expiry, files-remaining, `pin_required`, and the
-  **status** — `waiting` | `received` (with the encrypted filename meta + size) |
-  `failed` (with a `reason`). This is what both the upload page and `dove
-  requests` read. MAC-gated: a forged/random id is rejected before any DB touch.
-- **`GET /verify/<id>`** — reused verbatim: PIN pre-check, rate-limited, no
-  side-effect on the file.
-- **`GET /up/<id>`** — the new one. After the PIN check, it **atomically**
-  decrements the upload budget and returns a **302 to a presigned PUT** for a
-  **gate-chosen** object key (never uploader-chosen — nobody can overwrite an
-  existing object), with a `content-length-range` condition so the upload is
-  size-capped. On a successful PUT the row records the ciphertext's key + size +
-  the uploader's encrypted filename meta, flipping status to `received`.
+## The gate routes
+
+Alongside the share routes (`/d`, `/meta`, `/dl`), MAC-gated on `<id>` before any
+DynamoDB/S3 touch (`meta`, `verify`, `dl`, `rmeta`, `up`, `done`):
+
+- **`GET /r/<id>`** — serve the upload page (`request.html`), origin injected for
+  `__OGBASE__`. Static, cache-friendly, no side effect — like `/d`. Not MAC-gated
+  (the page is share-agnostic; the id is read client-side).
+- **`GET /rmeta/<id>`** — the request's policy + state as JSON, free. Returns the
+  encrypted `meta` (from/message/desc), `expires_at`, `uploads_remaining`,
+  `pin_required`, `locked`, and a computed `status` — `waiting` | `received`
+  (with `name_meta` + `size`) | `failed` (with a `reason`). Status order:
+  received → locked → rate-limited → expired → waiting. Read by both the upload
+  page and `dove requests`.
+- **`GET /verify/<id>?pin=`** — PIN pre-check, rate-limited, no side effect on the
+  upload. Kind-aware: for a request it checks `uploads_remaining` and
+  not-yet-received; the share path (kind absent) is unchanged.
+- **`GET /up/<id>?pin=`** — after the PIN check, atomically increments
+  `upload_attempts` (past its ceiling → `429 rate-limited`), verifies budget +
+  unexpired + not-yet-received, and returns a **presigned S3 POST policy**
+  (`generate_presigned_post`) as JSON `{url, fields, key}` for the **gate-chosen**
+  key `req/<id>`, with a `content-length-range` condition capping the upload at
+  **512 MiB**. It does **not** decrement the budget (so a failed upload can be
+  retried up to the `upload_attempts` ceiling).
+- **`POST /done/<id>?pin=`** — the browser calls this after a successful S3 POST,
+  with the encrypted filename blob in the body. The gate `head_object`s
+  `req/<id>` (confirming the upload landed), then atomically sets `s3_key`,
+  `size`, `upload_meta`, `received_at` and decrements `uploads_remaining` under
+  `attribute_not_exists(s3_key)` — idempotent, and it never records a
+  fulfilment the object doesn't back. This is where the budget is spent and
+  `status` flips to `received`.
+
+(The gate dispatches by path, not HTTP method; the methods above are what the
+page and CLI use.)
 
 ## The request row (DynamoDB) and rate limiting
-
-A request row mirrors a share's policy row, with an **upload** budget instead of
-downloads:
 
 ```
 id, kind=request, uploads_remaining, uploads_total, expires_at,
 pin_hash (optional), pin_attempts, upload_attempts,
-meta (encrypted from/message trust blob),
-status, reason,          # computed/served state
-# set on fulfilment:
-s3_key, size, upload_meta (encrypted filename blob), received_at
+meta (encrypted from/message/desc trust blob),
+# set on fulfilment by /done:
+s3_key (= req/<id>), size, upload_meta (encrypted filename blob), received_at
 ```
 
-**Two counters, both anchored to the request's s3 key** (its id):
-- **`pin_attempts`** — the share PIN-lockout, reused: each wrong PIN at `/verify`
-  or `/up` increments it; at the ceiling the request is `locked`.
-- **`upload_attempts`** — the new rate limit tied to the s3 key: each `/up` call
-  that hands out a presigned PUT increments it; past its ceiling `/up` refuses,
-  even with a correct PIN, so a leaked link with a known PIN still can't
-  hammer/retry the upload forever.
+Two counters, both keyed to the request's s3 key (its id), both race-safe
+conditional writes:
 
-Both are conditional writes (the same race-safe pattern as the share PIN
-counter), so concurrent attempts can't slip past a ceiling. Either ceiling, or
-the expiry, ends the request.
+- **`pin_attempts`** — the share PIN lockout, reused: each wrong PIN at `/verify`
+  or `/up` increments it; at `MAX_PIN_ATTEMPTS` (5) the request is **locked**.
+- **`upload_attempts`** — each `/up` handout increments it; past
+  `MAX_UPLOAD_ATTEMPTS` (10) `/up` refuses even with a correct PIN, so a leaked
+  link with a known PIN can't hammer the upload forever (**rate-limited**).
 
-**Failure reasons** surfaced by `/rmeta` (and rendered by the CLI inbox):
-`locked` (too many wrong PINs), `rate-limited` (too many upload attempts on the
-key without a completed PUT), `expired` (window closed with no upload). A
-completed upload is `received`; an untouched, unexpired request is `waiting`.
+`status`/`reason` surfaced by `/rmeta` (and rendered by the CLI): `locked`,
+`rate-limited`, `expired` (window closed, no upload), `received` (a completed
+upload), `waiting` (open, untouched).
 
 ## The requester side (dove-core + CLI)
 
-- **`dove request "the signed NDA" --from "Phil" --pin --expires 1d`** — mint the
-  request: generate the fragment key, mint a MAC'd id, write the request row
-  (upload budget, expiry, `pin_hash`, encrypted from/message), record
-  `{id, fragment_key, description, created}` in a **local request ledger**, and
-  print the link `<gate>/r/<id>#<fragment>` to send. `--from`/`--message` are the
-  trust data — required in spirit (the whole point is the other person knowing
-  who's asking); encrypted in the fragment, server-blind.
-- **`dove requests`** — for each ledger entry, call `/rmeta` and render the live
-  state: *waiting* · *received (name · size)* · *failed · locked after 5
-  attempts*. A **live pull, not a poll** — checking the inbox *is* the query;
-  dove stores no fulfilment state of its own (the row is the source of truth).
-  (The desktop app will add a real inbox with a small internal daemon that
-  watches in the background; the CLI deliberately does not.)
-- **`dove requests get <id>`** — collect: `/rmeta` confirms `received` and yields
-  the encrypted filename meta; `s3:GetObject` pulls the ciphertext with the
-  scoped key; decrypt with the stored fragment key; save under the real filename.
+- **`dove request "<what you need>" --from --message --pin --expires --uploads`**
+  → `SelfHosted::create_request`: mint a MAC'd id (`crypto::new_share_id`),
+  generate the fragment key, write the request row with the **scoped IAM key**
+  (`dynamodb:PutItem`, no operator profile), record `{id, fragment, description,
+  created_at}` in a **local request ledger**, and return the link
+  `<gate>/r/<id>#<fragment>`. `--from`/`--message` are the trust data, encrypted
+  in the fragment, server-blind. Requires the full tier.
+- **`dove requests`** → for each ledger entry, `request_status` calls `/rmeta` and
+  renders the live state (*waiting* · *received (name · size)* · *failed ·
+  reason*). A live pull, not a poll; dove keeps no fulfilment state of its own.
+  One unreachable row degrades to a single "unreachable" line, never blanking the
+  list.
+- **`dove requests get <id>`** → `collect_request`: `/rmeta` confirms `received`
+  and yields the encrypted filename; the object is fetched from S3 with the
+  scoped key (`store.presign_get("req/<id>")` + fetch), decrypted with the stored
+  fragment, and saved under the real filename.
+
+The **local request ledger** (`~/.config/dove/requests.json`, honoring
+`XDG_CONFIG_HOME`) is chmod **0600** because, unlike the share ledger, it stores
+the `fragment` — the decryption key — and it is the requester's only durable copy
+of it (the link, which also carries the fragment, is handed to the other party).
+
+## One file per request (v1)
+
+A request completes after one file: `uploads_remaining`/`uploads_total` are 1,
+and `received` is terminal (`/up` refuses once `s3_key` is set). Multi-file is
+out of scope (see below): sharing one key across uploaders would let them read
+each other's uploads, so it needs its own key handling.
 
 ## The browser page
 
-`RequestSurface` (the mock in dove-site) is the UI; the build wires the crypto:
-the **mirror of the decryptor page** — read the fragment key, take the PIN (fold
-it into the key), encrypt the chosen file **client-side** into the container, and
-PUT the ciphertext to the gate's presigned URL. The page's states
-(`pin`/`verifying`/`wrong-pin`/`locked`/`ready`/`selected`/`uploading`/`complete`/
-`expired`/`error`) map onto `/verify` + `/up` responses. Nothing uploads on page
-open or PIN check — only on the explicit "Encrypt & send" click.
+`assets/request.html` (built from dove-site's `RequestSurface`, embedded in the
+gate via `include_str!` and shipped in the Lambda zip). Self-contained (inline
+CSS + `is:inline` JS). It reads the fragment key, calls `/rmeta` and decrypts the
+trust blob to show who's asking + why, takes the PIN (`/verify`), then on the
+explicit "Encrypt & send" click encrypts the chosen file into the container,
+`GET /up`, POSTs the ciphertext to the returned presigned S3 POST, and `POST
+/done` with the encrypted filename. Nothing uploads on page open or PIN check.
+Its unfurl uses a distinct `og-request.png` card so a request link previews
+differently from a share.
 
 ## Provisioning
 
-The only infra change: `gate_role_policy` gains `s3:PutObject` on the bucket. The
-scoped user's policy is unchanged (already covers create + collect). Applied
-idempotently on the next `dove provision full`.
+The only infra beyond a share: the gate role gains `s3:PutObject` (to presign the
+upload), the bucket CORS allows cross-origin `POST` (the browser uploads directly
+to S3), and CloudFront serves + caches `/r/*` and allows `POST` on the default
+behavior (so `POST /done` reaches the gate). All applied idempotently by
+`dove provision full`; the reuse path merges these into an existing distribution
+without disturbing its custom domain/cert.
 
-## Out of scope (v1)
+## Source-link audit (contract-locking tests)
 
-- **Multiple files per request** — v1 is one file (matches the mock's "one
-  file"). Multi means uploaders sharing one key can read each other's uploads, so
-  it needs its own key handling; deferred.
-- **The desktop app's inbox + background daemon** — the CLI is on-demand pull.
-- **Cloud-backend requests** — self-hosted only; request/collect land as
-  `SelfHosted` methods, structured so a `Requests` trait can wrap them later, the
-  same way `Transfer` is set up.
-- **Push notification of fulfilment** — poll/pull only.
+- `tests/browser_crypto_compat.rs` — browser→Rust container + meta byte-compat;
+  served-page-equals-module drift guard.
+- `assets/test_gate.py` — MAC gating (forged id → 403), `/rmeta` status
+  computation, `/up` rate-limit ceiling + presigned POST, `/done` head-object +
+  idempotent finalize, kind-aware `/verify`.
+- `src/backend/self_hosted.rs` tests — `request_item_json_*` (row wire shape),
+  `request_link_format_is_locked` (link golden), `rmeta_to_status_*` (JSON → state).
+- `src/request_ledger.rs` tests — record/all/get/remove round-trip and the 0600
+  permission.
+- `src/provision/cloudfront.rs` tests — `merge_request_behaviors` preserves the
+  alias + cert while adding POST and `/r/*`.
 
-## Decisions of record
+## Genuinely future (not shipped)
 
-- Request container = share's container, byte-identical, both directions.
-- Gate-chosen object key + `content-length-range` cap + single-upload budget;
-  a leaked link still needs the PIN and writes exactly one bounded object.
-- Two counters per request (keyed to its s3 key): `pin_attempts` (→ `locked`) and
-  `upload_attempts` (→ `rate-limited`); either ceiling, or expiry, ends it.
-- Requester needs no new AWS permissions; only the gate role gains `s3:PutObject`.
-- `dove requests` is a live pull; failure + reason are first-class inbox states.
+- **Multiple files per request**, per-uploader inboxes, or shared request links
+  with mutually visible objects (`BUILD_LIST.md` deferred; needs its own key
+  handling).
+- **Streaming / resumable** browser uploads to raise the 512 MiB ceiling on
+  constrained devices (`BUILD_LIST.md` CORE-008).
+- **Request revocation** before expiry (`BUILD_LIST.md` CORE-003).
+- Push/background notification of fulfilment — the CLI is on-demand pull only.
