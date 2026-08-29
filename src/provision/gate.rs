@@ -20,6 +20,12 @@ pub const SOURCE: &str = include_str!("../../assets/gate.py");
 /// `dist/share/index.html` to `assets/share.html`.
 pub const PAGE: &str = include_str!("../../assets/share.html");
 
+/// The self-contained request/upload page (built from dove-site), served by the
+/// gate at `/r`. It encrypts the chosen file in the browser (WebCrypto) into the
+/// same container `crypto::decrypt` reads, then uploads. Regenerate with: build
+/// dove-site, then copy `dist/share/request/index.html` to `assets/request.html`.
+pub const REQUEST_PAGE: &str = include_str!("../../assets/request.html");
+
 /// The link-preview image, shipped in the Lambda zip and served at `/og.png`.
 pub const OG_PNG: &[u8] = include_bytes!("../../assets/og.png");
 
@@ -37,6 +43,8 @@ pub fn write_deployment_zip(dest: &Path) -> Result<()> {
     zip.write_all(SOURCE.as_bytes())?;
     zip.start_file("share.html", SimpleFileOptions::default())?;
     zip.write_all(PAGE.as_bytes())?;
+    zip.start_file("request.html", SimpleFileOptions::default())?;
+    zip.write_all(REQUEST_PAGE.as_bytes())?;
     zip.start_file("og.png", SimpleFileOptions::default())?;
     zip.write_all(OG_PNG)?;
     zip.finish()?;
@@ -55,6 +63,17 @@ mod tests {
     }
 
     #[test]
+    fn request_page_is_self_contained_with_ogbase() {
+        // The gate serves one HTML string, so the page must inline its own JS/CSS
+        // and only reference the same font @import share.html uses.
+        assert!(REQUEST_PAGE.contains("__OGBASE__/og.png"));
+        assert!(REQUEST_PAGE.contains("async function encrypt")); // real crypto is inlined
+        assert!(!REQUEST_PAGE.contains("<script type=\"module\"")); // no bundled/external JS
+        assert!(!REQUEST_PAGE.contains("rel=\"stylesheet\"")); // CSS inlined
+        assert!(!REQUEST_PAGE.contains("Phil")); // no real name in the served page
+    }
+
+    #[test]
     fn deployment_zip_contains_the_handler_file() {
         let mut b = [0u8; 6];
         getrandom::getrandom(&mut b).unwrap();
@@ -65,6 +84,8 @@ mod tests {
         let f = std::fs::File::open(&dest).unwrap();
         let mut archive = zip::ZipArchive::new(f).unwrap();
         assert!(archive.by_name("lambda_function.py").is_ok());
+        assert!(archive.by_name("share.html").is_ok());
+        assert!(archive.by_name("request.html").is_ok());
         std::fs::remove_file(&dest).ok();
     }
 }
