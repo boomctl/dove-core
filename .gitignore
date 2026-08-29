@@ -3,6 +3,10 @@
 **/*.rs.bk
 Cargo.lock.orig
 
+# Python (gate handler tests)
+__pycache__/
+*.pyc
+
 # Secrets & keys — NEVER commit these. dove mints share keys and holds cloud
 # credentials; none of that belongs in git.
 secrets.toml

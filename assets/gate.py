@@ -1,6 +1,6 @@
 """dove access gate — the full tier's policy enforcer and page server.
 
-Fronted by a Lambda Function URL. Three routes:
+Fronted by a Lambda Function URL. Share (download) routes:
 
   GET /d/<id>/<name>  → serve the decryptor page (no decrement; unfurler-safe)
   GET /meta/<id>      → the share's policy as JSON (free; for the page to show
@@ -8,8 +8,17 @@ Fronted by a Lambda Function URL. Three routes:
   GET /dl/<id>        → check + atomically decrement the download budget, then
                         302 to a short-lived presigned S3 URL
 
-It never sees the decryption key — that rides the URL fragment, which browsers
-and HTTP clients never send. Environment: BUCKET, TABLE.
+File-request (upload) routes — a request row carries kind="request":
+
+  GET  /r/<id>        → serve the upload page (static; Task 6 wires the real page)
+  GET  /rmeta/<id>    → the request's status as JSON (waiting/received/failed)
+  GET  /up/<id>       → PIN-gated, rate-limited handout of a presigned S3 POST
+                        policy (content-length-range capped); no budget spent
+  POST /done/<id>     → finalize: confirm the object, record it, spend the budget
+
+/verify is shared by both and is kind-aware. The gate never sees the decryption
+key — that rides the URL fragment, which browsers and HTTP clients never send.
+Environment: BUCKET, TABLE.
 """
 
 import base64
@@ -29,6 +38,19 @@ TABLE = os.environ["TABLE"]
 # checks online — a handful of tries against a 6-digit PIN is negligible odds,
 # and locking makes brute force impossible rather than merely slow.
 MAX_PIN_ATTEMPTS = 5
+
+# Presigned-upload handouts a file-request will issue before it rate-limits. The
+# budget of *successful* uploads (uploads_remaining) is spent only at /done, so
+# this ceiling is the anti-hammer on the handout itself — a failed upload can be
+# retried up to this many times without burning the budget.
+MAX_UPLOAD_ATTEMPTS = 10
+
+# The content-length-range ceiling baked into every presigned POST policy, so S3
+# itself rejects an over-size upload at PUT time (the gate never sees the bytes).
+MAX_UPLOAD = 512 * 1024 * 1024  # 512 MiB
+
+# CORS for the JSON the browser upload page fetches cross-origin from the gate.
+_CORS = {"access-control-allow-origin": "*"}
 
 _ddb = boto3.client("dynamodb")
 _s3 = boto3.client("s3")
@@ -102,9 +124,10 @@ def handler(event, _context):
     route, share_id = parts[0], parts[1]
 
     # Verify the id's MAC before any DynamoDB/S3 touch — a forged or random id is
-    # rejected here, for the cost of a hash. (The page /d is served regardless;
-    # it's static and cheap, and its /meta call is where the real work is gated.)
-    if route in ("meta", "verify", "dl") and not _valid_id(share_id):
+    # rejected here, for the cost of a hash. (The pages /d and /r are served
+    # regardless; they're static and cheap, and their /meta|/rmeta call is where
+    # the real work is gated.)
+    if route in ("meta", "verify", "dl", "rmeta", "up", "done") and not _valid_id(share_id):
         return _resp(403, "not a dove share link")
 
     if route == "d":
@@ -113,6 +136,14 @@ def handler(event, _context):
         # og:image / og:url are absolute (unfurlers require it).
         page = PAGE.replace("__OGBASE__", _origin(event))
         return _resp(200, page, "text/html; charset=utf-8")
+
+    if route == "r":
+        # The upload page for a file-request. Static and NOT MAC-gated (like /d);
+        # its /rmeta call is where the request is actually resolved. Task 5 builds
+        # the real request.html and Task 6 compiles it in + wires CloudFront /r/*;
+        # until then this is a placeholder (never a cold-start read of a file that
+        # does not exist yet, which would crash the whole Lambda).
+        return _resp(200, "dove file request", "text/html; charset=utf-8")
 
     if route == "meta":
         return _meta(share_id)
@@ -126,6 +157,23 @@ def handler(event, _context):
     if route == "dl":
         params = event.get("queryStringParameters") or {}
         return _download(share_id, params.get("pin"))
+
+    if route == "rmeta":
+        return _rmeta(share_id)
+
+    if route == "up":
+        params = event.get("queryStringParameters") or {}
+        return _up(share_id, params.get("pin"))
+
+    if route == "done":
+        params = event.get("queryStringParameters") or {}
+        body = event.get("body") or ""
+        if event.get("isBase64Encoded"):
+            try:
+                body = base64.b64decode(body).decode()
+            except Exception:  # noqa: BLE001
+                body = ""
+        return _done(share_id, params.get("pin"), body)
 
     return _resp(404, "not a dove share link")
 
@@ -203,7 +251,17 @@ def _pin_gate(share_id, item, pin):
 def _verify(share_id, pin):
     now = int(time.time())
     item = _ddb.get_item(TableName=TABLE, Key={"id": {"S": share_id}}).get("Item")
-    if not item or int(item["expires_at"]["N"]) <= now or int(item["downloads_remaining"]["N"]) <= 0:
+    # Kind-aware liveness. A request row is live while it has upload budget, is
+    # unexpired, and hasn't already received a file; a share row keeps its exact
+    # original test (downloads_remaining), byte-for-byte.
+    if item and item.get("kind", {}).get("S") == "request":
+        if (
+            int(item["expires_at"]["N"]) <= now
+            or int(item.get("uploads_remaining", {}).get("N", "0")) <= 0
+            or "s3_key" in item
+        ):
+            return _resp(410, json.dumps({"error": "gone"}), "application/json")
+    elif not item or int(item["expires_at"]["N"]) <= now or int(item["downloads_remaining"]["N"]) <= 0:
         return _resp(410, json.dumps({"error": "gone"}), "application/json")
     # Same PIN gate as the download (verify + rate-limit + lock), but no decrement.
     gate = _pin_gate(share_id, item, pin)
@@ -261,3 +319,161 @@ def _download(share_id, pin):
         ExpiresIn=900,
     )
     return _resp(302, "", extra={"location": presigned})
+
+
+# --- file-request routes ---------------------------------------------------
+# A request row is a share row's mirror image: instead of a budget of downloads
+# it holds a budget of *uploads*. The same id MAC, the same PIN gate, and the
+# same atomic conditional-update idiom carry over unchanged.
+
+
+def _rmeta(request_id):
+    """The request's status for the upload page and `dove requests`. Free (no
+    decrement); CORS-open so the browser page can fetch it cross-origin."""
+    now = int(time.time())
+    item = _ddb.get_item(TableName=TABLE, Key={"id": {"S": request_id}}).get("Item")
+    if not item:
+        return _resp(404, json.dumps({"error": "not found"}), "application/json", _CORS)
+
+    pin_required = "pin_hash" in item
+    pin_attempts = int(item.get("pin_attempts", {}).get("N", "0"))
+    upload_attempts = int(item.get("upload_attempts", {}).get("N", "0"))
+    expires_at = int(item["expires_at"]["N"])
+    received = "s3_key" in item
+    locked = pin_attempts >= MAX_PIN_ATTEMPTS
+
+    # Status, in strict priority order (a received file wins over any failure;
+    # failures rank locked > rate-limited > expired).
+    reason = None
+    if received:
+        status = "received"
+    elif pin_attempts >= MAX_PIN_ATTEMPTS:
+        status, reason = "failed", "locked"
+    elif upload_attempts >= MAX_UPLOAD_ATTEMPTS:
+        status, reason = "failed", "rate-limited"
+    elif expires_at <= now:
+        status, reason = "failed", "expired"
+    else:
+        status = "waiting"
+
+    body = {
+        # Opaque encrypted trust blob (from/message/desc); the client decrypts it
+        # with the fragment secret. The gate can't read it.
+        "meta": item.get("meta", {}).get("S", ""),
+        "expires_at": expires_at,
+        "uploads_remaining": int(item.get("uploads_remaining", {}).get("N", "0")),
+        "pin_required": pin_required,
+        "locked": locked,
+        "status": status,
+        "reason": reason,
+    }
+    if received:
+        # The filename blob the uploader sealed (encrypted client-side) and the
+        # confirmed object size, so the requester's page can name and size it.
+        body["name_meta"] = item.get("upload_meta", {}).get("S", "")
+        body["size"] = int(item.get("size", {}).get("N", "0"))
+    return _resp(200, json.dumps(body), "application/json", _CORS)
+
+
+def _up(request_id, pin):
+    """Hand out a short-lived presigned S3 POST policy for the uploader. PIN-gated
+    and rate-limited; the upload budget is NOT spent here (only at /done), so a
+    failed upload can be retried up to MAX_UPLOAD_ATTEMPTS times."""
+    now = int(time.time())
+    item = _ddb.get_item(TableName=TABLE, Key={"id": {"S": request_id}}).get("Item")
+    if not item or item.get("kind", {}).get("S") != "request":
+        return _resp(404, json.dumps({"error": "not found"}), "application/json", _CORS)
+    if (
+        int(item["expires_at"]["N"]) <= now
+        or "s3_key" in item  # already received
+        or int(item.get("uploads_remaining", {}).get("N", "0")) <= 0
+    ):
+        return _resp(410, json.dumps({"error": "gone"}), "application/json", _CORS)
+
+    # Second factor: verify the PIN (if any) before issuing a handout.
+    gate = _pin_gate(request_id, item, pin)
+    if gate is not None:
+        return gate
+
+    # Anti-hammer ceiling on the number of presigned handouts. Atomic: the same
+    # op that counts the attempt rejects it once the ceiling is reached.
+    try:
+        _ddb.update_item(
+            TableName=TABLE,
+            Key={"id": {"S": request_id}},
+            UpdateExpression="SET upload_attempts = if_not_exists(upload_attempts, :z) + :one",
+            ConditionExpression="attribute_not_exists(upload_attempts) OR upload_attempts < :max",
+            ExpressionAttributeValues={
+                ":one": {"N": "1"},
+                ":z": {"N": "0"},
+                ":max": {"N": str(MAX_UPLOAD_ATTEMPTS)},
+            },
+        )
+    except _ddb.exceptions.ConditionalCheckFailedException:
+        return _resp(429, json.dumps({"error": "rate-limited"}), "application/json", _CORS)
+
+    key = f"req/{request_id}"
+    # A POST policy (not a bare PUT) so S3 enforces the size cap at upload time —
+    # the gate never learns the size, so it couldn't sign a Content-Length itself.
+    post = _s3.generate_presigned_post(
+        Bucket=BUCKET,
+        Key=key,
+        Conditions=[["content-length-range", 0, MAX_UPLOAD]],
+        ExpiresIn=900,
+    )
+    body = json.dumps({"url": post["url"], "fields": post["fields"], "key": key})
+    return _resp(200, body, "application/json", _CORS)
+
+
+def _done(request_id, pin, body_meta):
+    """Finalize an upload the browser reports complete: confirm the object exists,
+    record it, and spend one unit of the upload budget. Idempotent — a second
+    call (retry, double-submit) is a no-op that still returns 200."""
+    now = int(time.time())
+    item = _ddb.get_item(TableName=TABLE, Key={"id": {"S": request_id}}).get("Item")
+    if not item or item.get("kind", {}).get("S") != "request":
+        return _resp(404, json.dumps({"error": "not found"}), "application/json", _CORS)
+
+    # Same PIN gate as /up (the id is already MAC-gated).
+    gate = _pin_gate(request_id, item, pin)
+    if gate is not None:
+        return gate
+
+    key = f"req/{request_id}"
+    try:
+        head = _s3.head_object(Bucket=BUCKET, Key=key)
+    except Exception:  # noqa: BLE001 - any head failure means "not confirmably there"
+        return _resp(410, json.dumps({"error": "no upload found"}), "application/json", _CORS)
+    size = int(head.get("ContentLength", 0))
+
+    # Extract the encrypted filename blob from the JSON body (browser-produced).
+    upload_meta = ""
+    try:
+        upload_meta = (json.loads(body_meta) or {}).get("upload_meta", "") if body_meta else ""
+    except Exception:  # noqa: BLE001
+        upload_meta = ""
+
+    try:
+        # Atomic + idempotent: record the object and spend one upload only if this
+        # request has not already received one (attribute_not_exists(s3_key)).
+        _ddb.update_item(
+            TableName=TABLE,
+            Key={"id": {"S": request_id}},
+            UpdateExpression=(
+                "SET s3_key = :k, size = :sz, upload_meta = :um, received_at = :now, "
+                "uploads_remaining = uploads_remaining - :one"
+            ),
+            ConditionExpression="attribute_not_exists(s3_key)",
+            ExpressionAttributeValues={
+                ":k": {"S": key},
+                ":sz": {"N": str(size)},
+                ":um": {"S": upload_meta},
+                ":now": {"N": str(now)},
+                ":one": {"N": "1"},
+            },
+        )
+    except _ddb.exceptions.ConditionalCheckFailedException:
+        # Already received — a retry or a double-submit. Treat as success.
+        return _resp(200, json.dumps({"ok": True}), "application/json", _CORS)
+
+    return _resp(200, json.dumps({"ok": True}), "application/json", _CORS)
