@@ -314,21 +314,35 @@ impl SelfHosted {
 
         // A local record of {id, fragment, description} is the only way
         // `dove requests`/`collect` can later decrypt whatever comes in —
-        // the gate never sees the fragment. Best-effort, like the share
-        // ledger: it never fails the request itself.
-        let _ = request_ledger::record(RequestRecord {
+        // the gate never sees the fragment, and (unlike a share) it's never
+        // handed to anyone else either: this ledger row is the requester's
+        // ONLY durable copy of the decryption key. Best-effort like the
+        // share ledger — a write failure never fails the request itself,
+        // since the link below still carries the fragment — but silent is
+        // wrong here, so a failure surfaces as a progress warning instead of
+        // being swallowed.
+        let fragment = crypto::key_to_fragment(&fragment_secret);
+        if let Err(e) = request_ledger::record(RequestRecord {
             id: id.clone(),
-            fragment: crypto::key_to_fragment(&fragment_secret),
+            fragment: fragment.clone(),
             description: req.description.clone(),
             created_at: now_epoch(),
-        });
+        }) {
+            p.field(
+                "warning",
+                &format!(
+                    "couldn't save this request locally ({e}) — keep the printed link; \
+                     it carries your only decryption key"
+                ),
+            );
+        }
 
         let gate = self
             .cfg
             .gate_url
             .as_ref()
             .ok_or_else(|| Error::Config("no gate URL in config".into()))?;
-        let link = request_link(gate, &id, &crypto::key_to_fragment(&fragment_secret));
+        let link = request_link(gate, &id, &fragment);
 
         Ok(NewRequest { id, link })
     }

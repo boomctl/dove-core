@@ -313,8 +313,13 @@ pub fn distribution_config(caller_ref: &str, origin_host: &str, page_fn_arn: &st
         "DefaultCacheBehavior": {
             "TargetOriginId": "gate",
             "ViewerProtocolPolicy": "redirect-to-https",
+            // The request feature's ONLY POST is the upload finalize,
+            // `POST {origin}/done/<id>` — CloudFront 403s any method not in
+            // the default behavior's AllowedMethods before it ever reaches
+            // the gate, so POST must be allowed here (never cached, though:
+            // CachedMethods stays GET/HEAD).
             "AllowedMethods": {
-                "Quantity": 2, "Items": ["GET", "HEAD"],
+                "Quantity": 7, "Items": ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"],
                 "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}
             },
             "CachePolicyId": CACHE_DISABLED,
@@ -375,5 +380,30 @@ mod tests {
         assert_eq!(r_behavior["CachePolicyId"], CACHING_OPTIMIZED);
         assert!(c.contains(ALL_VIEWER_EXCEPT_HOST));
         assert!(!c.contains("OriginAccessControlId")); // no OAC — plain origin
+
+        // The default behavior must allow POST — the request feature's
+        // upload finalize, `POST {origin}/done/<id>`, is the only POST on
+        // the whole gate, and CloudFront 403s anything outside
+        // AllowedMethods before it reaches the origin. It must still never
+        // be cached: CachedMethods stays exactly GET/HEAD.
+        let default_methods = &parsed["DefaultCacheBehavior"]["AllowedMethods"];
+        let allowed: Vec<&str> = default_methods["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            allowed.contains(&"POST"),
+            "default behavior must allow POST for /done"
+        );
+        assert!(allowed.contains(&"GET") && allowed.contains(&"HEAD"));
+        let cached: Vec<&str> = default_methods["CachedMethods"]["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(cached, vec!["GET", "HEAD"]);
     }
 }
