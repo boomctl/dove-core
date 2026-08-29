@@ -22,7 +22,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 | Order | ID | Outcome | Enables |
 |---:|---|---|---|
 | 0 | CORE-000 ✅ done | Source-aligned request documentation | Safe planning |
-| 1 | CORE-001 | Honest one-file request and PIN boundaries | DOVE-001 |
+| 1 | CORE-001 ✅ done | Honest one-file request and PIN boundaries | DOVE-001 |
 | 2 | CORE-002 | Request browser preflight and bounded memory story | Safer uploads |
 | 3 | CORE-003 | Request revoke/lifecycle API | DOVE-003 |
 | 4 | CORE-004 | Typed provision and destroy plans | DOVE-004, DOVE-007 |
@@ -48,7 +48,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 
 ## CORE-001 — Enforce the v1 one-file and PIN contract in core
 
-**Priority:** P0
+**Priority:** P0 — **✅ DONE:** `src/policy.rs` `validate_uploads`/`validate_pin` (4–6 digits) enforced before DDB/S3 on both share + request paths; request key stays the raw fragment.
 
 **Problem:** `CreateRequest.uploads` accepts arbitrary values although the current object/state model completes after one file. Core callers can also provide PIN strings the default browser cannot enter.
 
