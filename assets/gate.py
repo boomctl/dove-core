@@ -78,6 +78,19 @@ REQUEST_PAGE = (Path(__file__).parent / "request.html").read_text()
 # The link-preview image messaging apps show when a share link is pasted. Generic
 # and branded — it can't reveal the filename (that's E2E), which is the point.
 OG_PNG = (Path(__file__).parent / "og.png").read_bytes()
+# A distinct card for file *requests*, so a request link's unfurl reads "requested",
+# not "shared" — the request page points its og:image here.
+OG_REQUEST_PNG = (Path(__file__).parent / "og-request.png").read_bytes()
+
+
+def _png(data):
+    """A cacheable image/png response for the unfurl link-preview cards."""
+    return {
+        "statusCode": 200,
+        "headers": {"content-type": "image/png", "cache-control": "public, max-age=86400"},
+        "body": base64.b64encode(data).decode(),
+        "isBase64Encoded": True,
+    }
 
 
 def _resp(status, body="", content_type="text/plain; charset=utf-8", extra=None):
@@ -112,13 +125,9 @@ def _valid_id(share_id):
 def handler(event, _context):
     raw = event.get("rawPath", "")
     if raw == "/og.png":
-        # Binary link-preview image (unfurlers fetch this via og:image).
-        return {
-            "statusCode": 200,
-            "headers": {"content-type": "image/png", "cache-control": "public, max-age=86400"},
-            "body": base64.b64encode(OG_PNG).decode(),
-            "isBase64Encoded": True,
-        }
+        return _png(OG_PNG)  # share-link unfurl (fetched by unfurlers via og:image)
+    if raw == "/og-request.png":
+        return _png(OG_REQUEST_PNG)  # request-link unfurl — distinct "requested" card
     parts = [p for p in raw.split("/") if p]
     if len(parts) < 2:
         return _resp(404, "not a dove share link")

@@ -29,6 +29,10 @@ pub const REQUEST_PAGE: &str = include_str!("../../assets/request.html");
 /// The link-preview image, shipped in the Lambda zip and served at `/og.png`.
 pub const OG_PNG: &[u8] = include_bytes!("../../assets/og.png");
 
+/// The request-link preview image, served at `/og-request.png` — a distinct
+/// "a file was requested" card so a request unfurl differs from a share's.
+pub const OG_REQUEST_PNG: &[u8] = include_bytes!("../../assets/og-request.png");
+
 /// The Lambda handler entrypoint: file `lambda_function.py`, function `handler`.
 pub const HANDLER: &str = "lambda_function.handler";
 /// The Lambda runtime the gate targets.
@@ -47,6 +51,8 @@ pub fn write_deployment_zip(dest: &Path) -> Result<()> {
     zip.write_all(REQUEST_PAGE.as_bytes())?;
     zip.start_file("og.png", SimpleFileOptions::default())?;
     zip.write_all(OG_PNG)?;
+    zip.start_file("og-request.png", SimpleFileOptions::default())?;
+    zip.write_all(OG_REQUEST_PNG)?;
     zip.finish()?;
     Ok(())
 }
@@ -66,7 +72,7 @@ mod tests {
     fn request_page_is_self_contained_with_ogbase() {
         // The gate serves one HTML string, so the page must inline its own JS/CSS
         // and only reference the same font @import share.html uses.
-        assert!(REQUEST_PAGE.contains("__OGBASE__/og.png"));
+        assert!(REQUEST_PAGE.contains("__OGBASE__/og-request.png"));
         assert!(REQUEST_PAGE.contains("async function encrypt")); // real crypto is inlined
         assert!(!REQUEST_PAGE.contains("<script type=\"module\"")); // no bundled/external JS
         assert!(!REQUEST_PAGE.contains("rel=\"stylesheet\"")); // CSS inlined

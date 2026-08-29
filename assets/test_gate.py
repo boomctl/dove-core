@@ -245,7 +245,7 @@ class RequestPageTest(GateTest):
         self.assertIn("A file was requested from you", resp["body"])
         # __OGBASE__ was replaced with this gate's own origin.
         self.assertNotIn("__OGBASE__", resp["body"])
-        self.assertIn("https://gate.example/og.png", resp["body"])
+        self.assertIn("https://gate.example/og-request.png", resp["body"])
 
 
 # --- MAC gating ------------------------------------------------------------
