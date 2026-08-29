@@ -6,6 +6,8 @@
 use crate::config::{Backend, SelfHostedConfig};
 use crate::error::{Error, Result};
 use crate::progress::Progress;
+use crate::request::{CreateRequest, NewRequest, RequestStatus};
+use crate::request_ledger::{self, RequestRecord};
 use crate::s3::Store;
 use crate::transfer::*;
 use crate::{crypto, duration as dur, ledger};
@@ -244,6 +246,226 @@ impl SelfHosted {
         if !out.status.success() {
             return Err(Error::Aws(format!(
                 "registering the share policy failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mint a `dove request`: the PIN-gated ask for someone else to upload a
+    /// file to you. Mirrors `share_full` run backwards — a MAC'd id, a fresh
+    /// fragment secret, an encrypted trust blob — but the row this writes
+    /// tracks an upload budget instead of a download budget, and there's no
+    /// content to encrypt yet (the other side supplies that later, via the
+    /// gate's `/up` + `/done`). Full tier only: a request needs the gate +
+    /// table the simple tier doesn't have.
+    pub fn create_request(&self, req: CreateRequest, p: &dyn Progress) -> Result<NewRequest> {
+        if !self.cfg.is_full() {
+            return Err(Error::Config(
+                "dove request needs the full tier (a gate + DynamoDB table) — provision it \
+                 with `dove provision full`."
+                    .into(),
+            ));
+        }
+
+        let gate_secret = crate::secrets::Secrets::load()
+            .map_err(|e| Error::Config(e.to_string()))?
+            .gate_secret
+            .ok_or_else(|| {
+                Error::Config(
+                    "no gate secret in secrets.toml — re-run `dove provision full`".into(),
+                )
+            })?;
+        let id = crypto::new_share_id(&gate_secret).map_err(|e| Error::Other(e.to_string()))?;
+
+        // The fragment secret is the content key for whatever gets uploaded,
+        // and the key for both meta blobs — never the PIN, which is only the
+        // gate's upload-authorization factor (see the wire contract). It
+        // never reaches the gate; it rides the URL fragment, and the local
+        // ledger below is the only other place it's kept.
+        let fragment_secret = crypto::gen_key();
+        let pin_hash = req.pin.as_deref().map(|pin| crypto::pin_hash(&id, pin));
+
+        // The trust blob: who's asking, their message, and what they're
+        // asking for. Encrypted with the fragment secret, so the gate holds
+        // it as opaque ciphertext (same as a share's meta blob) — the
+        // upload page decrypts it to show the uploader who they're trusting.
+        let meta_json = serde_json::json!({
+            "from": req.from.as_deref().unwrap_or(""),
+            "msg": req.message.as_deref().unwrap_or(""),
+            "desc": req.description,
+        })
+        .to_string();
+        let meta_blob = crypto::encrypt_meta(&fragment_secret, meta_json.as_bytes());
+
+        let expires_at = now_epoch() + req.expires.as_secs();
+        p.step("registering request");
+        let registered = self.put_request_item(
+            &id,
+            req.uploads,
+            expires_at,
+            pin_hash.as_deref(),
+            &meta_blob,
+        );
+        if registered.is_ok() {
+            p.done("registering request");
+        }
+        registered?;
+
+        // A local record of {id, fragment, description} is the only way
+        // `dove requests`/`collect` can later decrypt whatever comes in —
+        // the gate never sees the fragment. Best-effort, like the share
+        // ledger: it never fails the request itself.
+        let _ = request_ledger::record(RequestRecord {
+            id: id.clone(),
+            fragment: crypto::key_to_fragment(&fragment_secret),
+            description: req.description.clone(),
+            created_at: now_epoch(),
+        });
+
+        let gate = self
+            .cfg
+            .gate_url
+            .as_ref()
+            .ok_or_else(|| Error::Config("no gate URL in config".into()))?;
+        let link = request_link(gate, &id, &crypto::key_to_fragment(&fragment_secret));
+
+        Ok(NewRequest { id, link })
+    }
+
+    /// Live status of a request, straight from the gate's `/rmeta/<id>` — no
+    /// local fulfilment state exists (the gate is the only side that knows
+    /// whether anything's been uploaded).
+    pub fn request_status(&self, rec: &RequestRecord) -> Result<RequestStatus> {
+        let gate = self
+            .cfg
+            .gate_url
+            .as_ref()
+            .ok_or_else(|| Error::Config("no gate URL in config".into()))?;
+        let body = fetch_rmeta(gate, &rec.id)?;
+        let fragment_secret =
+            crypto::key_from_fragment(&rec.fragment).map_err(|e| Error::Other(e.to_string()))?;
+        Ok(rmeta_to_status(&body, &fragment_secret))
+    }
+
+    /// Collect what was uploaded: confirm the gate says `received`, decrypt
+    /// the filename from `/rmeta`'s `upload_meta`, then download the object
+    /// directly (the scoped key already has `s3:GetObject` — no gate
+    /// endpoint is involved in the download itself) and decrypt it with the
+    /// fragment secret. Mirrors `get()`'s download+decrypt path.
+    pub fn collect_request(
+        &self,
+        rec: &RequestRecord,
+        out: Option<PathBuf>,
+        p: &dyn Progress,
+    ) -> Result<Fetched> {
+        let gate = self
+            .cfg
+            .gate_url
+            .as_ref()
+            .ok_or_else(|| Error::Config("no gate URL in config".into()))?;
+        let body = fetch_rmeta(gate, &rec.id)?;
+        let v: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|e| Error::Other(format!("parsing the gate's response: {e}")))?;
+        if v["status"].as_str() != Some("received") {
+            return Err(Error::Other(
+                "this request hasn't been fulfilled yet".into(),
+            ));
+        }
+
+        let fragment_secret =
+            crypto::key_from_fragment(&rec.fragment).map_err(|e| Error::Other(e.to_string()))?;
+
+        // The filename rides `upload_meta` (`name_meta` in the /rmeta JSON),
+        // encrypted by the browser with the same fragment secret. Best-effort:
+        // a missing/undecryptable blob falls back to a generic name rather
+        // than failing the whole collect.
+        let name = decrypt_meta_field(&v, "name_meta", &fragment_secret, "name")
+            .unwrap_or_else(|| "upload".to_string());
+        // The create-time trust blob rides `meta`, same secret.
+        let from =
+            decrypt_meta_field(&v, "meta", &fragment_secret, "from").filter(|s| !s.is_empty());
+        let message =
+            decrypt_meta_field(&v, "meta", &fragment_secret, "msg").filter(|s| !s.is_empty());
+
+        let out_path = out.unwrap_or_else(|| PathBuf::from(&name));
+
+        let store = self.store()?;
+        let dl_url = store.presign_get(&format!("req/{}", rec.id), Duration::from_secs(300));
+        let resp = match ureq::get(&dl_url).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(Error::Aws(format!(
+                    "downloading the upload failed: HTTP {code}"
+                )))
+            }
+            Err(e @ ureq::Error::Transport(_)) => {
+                return Err(Error::Network(format!(
+                    "downloading the upload failed: {}",
+                    transport_err(e)
+                )))
+            }
+        };
+        let total: u64 = resp
+            .header("Content-Length")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let reader = CountingReader {
+            inner: resp.into_reader(),
+            seen: 0,
+            total,
+            progress: p,
+        };
+        let file = BufWriter::new(
+            File::create(&out_path)
+                .map_err(|e| Error::Other(format!("creating {}: {e}", out_path.display())))?,
+        );
+        crypto::decrypt(&fragment_secret, reader, file).map_err(|_| Error::Integrity)?;
+
+        Ok(Fetched {
+            path: out_path,
+            from,
+            message,
+        })
+    }
+
+    /// Write the request's row to DynamoDB using the same scoped-key pattern
+    /// as [`Self::put_policy_item`] — the operator's `dove request` never
+    /// needs elevated credentials either.
+    fn put_request_item(
+        &self,
+        id: &str,
+        uploads: u32,
+        expires_at: u64,
+        pin_hash: Option<&str>,
+        meta_blob: &str,
+    ) -> Result<()> {
+        let table = self
+            .cfg
+            .table
+            .as_ref()
+            .ok_or_else(|| Error::Config("no table in config".into()))?;
+        let item = request_item_json(id, uploads, expires_at, pin_hash, meta_blob).to_string();
+        let secrets = crate::secrets::Secrets::load()
+            .map_err(|e| Error::Config(format!("loading scoped credentials: {e}")))?;
+        let mut cmd = Command::new("aws");
+        cmd.env("AWS_ACCESS_KEY_ID", &secrets.access_key_id)
+            .env("AWS_SECRET_ACCESS_KEY", &secrets.secret_access_key)
+            .env("AWS_DEFAULT_REGION", &self.cfg.region);
+        cmd.args([
+            "dynamodb",
+            "put-item",
+            "--table-name",
+            table,
+            "--item",
+            &item,
+        ]);
+        let out = cmd
+            .output()
+            .map_err(|e| Error::Aws(format!("running aws dynamodb put-item: {e}")))?;
+        if !out.status.success() {
+            return Err(Error::Aws(format!(
+                "registering the request failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
@@ -625,6 +847,111 @@ fn share_key(filename: &str) -> String {
     )
 }
 
+/// Build the request row's DynamoDB put-item JSON (typed-attribute form),
+/// exactly as the wire contract specifies: `kind="request"`,
+/// `uploads_remaining`/`uploads_total` both seeded from `uploads`,
+/// `upload_attempts=0`, and — only when a PIN is set — `pin_hash` alongside
+/// `pin_attempts=0`. The pure core of [`SelfHosted::put_request_item`], split
+/// out so the exact attribute shape is testable without shelling out to
+/// `aws`.
+fn request_item_json(
+    id: &str,
+    uploads: u32,
+    expires_at: u64,
+    pin_hash: Option<&str>,
+    meta_blob: &str,
+) -> serde_json::Value {
+    let mut item = serde_json::json!({
+        "id": {"S": id},
+        "kind": {"S": "request"},
+        "uploads_remaining": {"N": uploads.to_string()},
+        "uploads_total": {"N": uploads.to_string()},
+        "expires_at": {"N": expires_at.to_string()},
+        "upload_attempts": {"N": "0"},
+        "meta": {"S": meta_blob},
+    });
+    if let Some(hash) = pin_hash {
+        item["pin_hash"] = serde_json::json!({"S": hash});
+        item["pin_attempts"] = serde_json::json!({"N": "0"});
+    }
+    item
+}
+
+/// The request link: `{gate}/r/{id}#{fragment}` — the request-page analogue
+/// of `share_full`'s `{gate}/d/{id}#{fragment}`. Factored so the exact
+/// assembly is testable without minting a real id/fragment.
+fn request_link(gate: &str, id: &str, fragment: &str) -> String {
+    format!("{gate}/r/{id}#{fragment}")
+}
+
+/// GET the gate's `/rmeta/<id>` and return the raw JSON body. Shared by
+/// `request_status` and `collect_request`; a missing id (404) maps to
+/// `Error::NotFound` since neither caller has a meaningful `RequestStatus`
+/// for "the gate has never heard of this id".
+fn fetch_rmeta(gate: &str, id: &str) -> Result<String> {
+    let url = format!("{gate}/rmeta/{id}");
+    match ureq::get(&url).call() {
+        Ok(r) => r
+            .into_string()
+            .map_err(|e| Error::Network(format!("reading the gate's response: {e}"))),
+        Err(ureq::Error::Status(404, _)) => Err(Error::NotFound),
+        Err(ureq::Error::Status(code, _)) => Err(Error::Other(format!(
+            "checking request status failed: HTTP {code}"
+        ))),
+        Err(e @ ureq::Error::Transport(_)) => Err(Error::Network(format!(
+            "checking request status failed: {}",
+            transport_err(e)
+        ))),
+    }
+}
+
+/// Map the gate's `/rmeta/<id>` JSON body to a [`RequestStatus`], decrypting
+/// the uploaded filename (`name_meta`) with `fragment_secret` when the
+/// status is `received`. Pure function — no network — so it's unit-testable
+/// from a fixed JSON string. Malformed JSON (the gate should never send
+/// this, but a proxy/CDN could mangle a body) maps to `Failed` rather than
+/// panicking or silently reading as `Waiting`.
+fn rmeta_to_status(body: &str, fragment_secret: &[u8; 32]) -> RequestStatus {
+    let v: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return RequestStatus::Failed {
+                reason: "malformed response from the gate".into(),
+            }
+        }
+    };
+    match v["status"].as_str().unwrap_or("waiting") {
+        "received" => {
+            let size = v["size"].as_u64().unwrap_or(0);
+            let name = decrypt_meta_field(&v, "name_meta", fragment_secret, "name")
+                .unwrap_or_else(|| "(encrypted)".to_string());
+            RequestStatus::Received { name, size }
+        }
+        "failed" => RequestStatus::Failed {
+            reason: v["reason"].as_str().unwrap_or("failed").to_string(),
+        },
+        _ => RequestStatus::Waiting,
+    }
+}
+
+/// Decrypt one string field out of a JSON body's named blob attribute
+/// (`meta` or `name_meta`): base64url-decode + AES-GCM-decrypt the blob at
+/// `v[blob_field]` with `fragment_secret`, then pull `json_key` out of the
+/// resulting plaintext JSON. `None` on any failure along the way (missing
+/// field, bad blob, wrong key, absent key in the plaintext) — every caller
+/// treats this as best-effort and supplies its own fallback.
+fn decrypt_meta_field(
+    v: &serde_json::Value,
+    blob_field: &str,
+    fragment_secret: &[u8; 32],
+    json_key: &str,
+) -> Option<String> {
+    let blob = v[blob_field].as_str()?;
+    let plain = crypto::decrypt_meta(fragment_secret, blob).ok()?;
+    let j: serde_json::Value = serde_json::from_slice(&plain).ok()?;
+    j[json_key].as_str().map(|s| s.to_string())
+}
+
 /// Fetch the gate's `/meta`, decrypt its `meta` blob with the secret, and
 /// return `(filename, from, message)`. Best-effort: any failure (not a gate
 /// link, no blob, decrypt error) yields `None` and `get` falls back to the
@@ -978,6 +1305,179 @@ mod tests {
         assert!(gate_enabled(br#"{"ReservedConcurrentExecutions": 5}"#));
         // Unparseable/empty output falls back to "enabled", same as before extraction.
         assert!(gate_enabled(b""));
+    }
+
+    #[test]
+    fn request_item_json_without_pin_matches_the_wire_contract() {
+        let item = request_item_json("abc123", 1, 1_700_000_000, None, "encrypted-trust-blob");
+        assert_eq!(
+            item,
+            serde_json::json!({
+                "id": {"S": "abc123"},
+                "kind": {"S": "request"},
+                "uploads_remaining": {"N": "1"},
+                "uploads_total": {"N": "1"},
+                "expires_at": {"N": "1700000000"},
+                "upload_attempts": {"N": "0"},
+                "meta": {"S": "encrypted-trust-blob"},
+            })
+        );
+    }
+
+    #[test]
+    fn request_item_json_with_pin_adds_pin_hash_and_pin_attempts() {
+        let item = request_item_json(
+            "abc123",
+            3,
+            1_700_000_000,
+            Some("deadbeefpinhash"),
+            "encrypted-trust-blob",
+        );
+        assert_eq!(
+            item,
+            serde_json::json!({
+                "id": {"S": "abc123"},
+                "kind": {"S": "request"},
+                "uploads_remaining": {"N": "3"},
+                "uploads_total": {"N": "3"},
+                "expires_at": {"N": "1700000000"},
+                "upload_attempts": {"N": "0"},
+                "meta": {"S": "encrypted-trust-blob"},
+                "pin_hash": {"S": "deadbeefpinhash"},
+                "pin_attempts": {"N": "0"},
+            })
+        );
+    }
+
+    #[test]
+    fn request_link_format_is_locked() {
+        let link = request_link("https://share.example.com", "abc123", "AAECAwQFBg");
+        assert_eq!(link, "https://share.example.com/r/abc123#AAECAwQFBg");
+    }
+
+    #[test]
+    fn rmeta_to_status_waiting_when_status_absent_or_waiting() {
+        let secret = [1u8; 32];
+        assert!(matches!(
+            rmeta_to_status(r#"{"status":"waiting"}"#, &secret),
+            RequestStatus::Waiting
+        ));
+        // Missing "status" also reads as waiting (the gate's default).
+        assert!(matches!(
+            rmeta_to_status("{}", &secret),
+            RequestStatus::Waiting
+        ));
+    }
+
+    #[test]
+    fn rmeta_to_status_failed_carries_the_reason() {
+        let secret = [1u8; 32];
+        let status = rmeta_to_status(r#"{"status":"failed","reason":"expired"}"#, &secret);
+        assert!(matches!(status, RequestStatus::Failed { reason } if reason == "expired"));
+    }
+
+    #[test]
+    fn rmeta_to_status_received_decrypts_the_filename() {
+        let secret = [2u8; 32];
+        let name_meta = crypto::encrypt_meta(&secret, br#"{"name":"invoice.pdf"}"#);
+        let body = serde_json::json!({
+            "status": "received",
+            "size": 4096,
+            "name_meta": name_meta,
+        })
+        .to_string();
+
+        let status = rmeta_to_status(&body, &secret);
+        match status {
+            RequestStatus::Received { name, size } => {
+                assert_eq!(name, "invoice.pdf");
+                assert_eq!(size, 4096);
+            }
+            other => panic!("expected Received, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rmeta_to_status_received_falls_back_when_name_meta_is_undecryptable() {
+        let secret = [3u8; 32];
+        let wrong_secret = [4u8; 32];
+        let name_meta = crypto::encrypt_meta(&wrong_secret, br#"{"name":"invoice.pdf"}"#);
+        let body = serde_json::json!({
+            "status": "received",
+            "size": 10,
+            "name_meta": name_meta,
+        })
+        .to_string();
+
+        let status = rmeta_to_status(&body, &secret);
+        match status {
+            RequestStatus::Received { name, size } => {
+                assert_eq!(name, "(encrypted)");
+                assert_eq!(size, 10);
+            }
+            other => panic!("expected Received, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rmeta_to_status_malformed_json_is_failed_not_a_panic() {
+        let secret = [1u8; 32];
+        let status = rmeta_to_status("not json", &secret);
+        assert!(
+            matches!(status, RequestStatus::Failed { reason } if reason == "malformed response from the gate")
+        );
+    }
+
+    #[test]
+    fn decrypt_meta_field_round_trips_and_is_none_on_failure() {
+        let secret = [5u8; 32];
+        let blob = crypto::encrypt_meta(&secret, br#"{"from":"Alex","msg":"the codes"}"#);
+        let v = serde_json::json!({ "meta": blob });
+
+        assert_eq!(
+            decrypt_meta_field(&v, "meta", &secret, "from").as_deref(),
+            Some("Alex")
+        );
+        assert_eq!(
+            decrypt_meta_field(&v, "meta", &secret, "msg").as_deref(),
+            Some("the codes")
+        );
+        // Wrong key → decrypt fails → None.
+        assert_eq!(decrypt_meta_field(&v, "meta", &[9u8; 32], "from"), None);
+        // Missing field → None.
+        assert_eq!(decrypt_meta_field(&v, "name_meta", &secret, "name"), None);
+        // Absent JSON key inside a validly-decrypted blob → None.
+        assert_eq!(decrypt_meta_field(&v, "meta", &secret, "desc"), None);
+    }
+
+    #[test]
+    fn create_request_requires_full_tier() {
+        let cfg = SelfHostedConfig {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            profile: None,
+            endpoint: None,
+            table: None,
+            gate_url: None, // not full tier
+            distribution_id: None,
+        };
+        let backend = Backend::self_hosted("default", &cfg).unwrap();
+        let sh = SelfHosted::from_backend(&backend).unwrap();
+        let err = sh
+            .create_request(
+                CreateRequest {
+                    description: "invoice".into(),
+                    from: None,
+                    message: None,
+                    pin: None,
+                    expires: Duration::from_secs(86_400),
+                    uploads: 1,
+                },
+                &crate::progress::Silent,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains("full tier"), "{err}");
     }
 
     #[test]

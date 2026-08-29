@@ -4,6 +4,23 @@
 //! render them without needing to know how the gate encodes state on the wire.
 //! See [`docs/REQUEST.md`](../docs/REQUEST.md) for the full design.
 
+use std::time::Duration;
+
+/// What to create: the ask (description), optional trust metadata (who's
+/// asking, why), an optional PIN the gate checks before handing out an
+/// upload slot, how long the link stays live, and the upload budget.
+/// `SelfHosted::create_request` consumes this; the CLI (and later the desktop
+/// app) build it from user input.
+#[derive(Debug, Clone)]
+pub struct CreateRequest {
+    pub description: String,
+    pub from: Option<String>,
+    pub message: Option<String>,
+    pub pin: Option<String>,
+    pub expires: Duration,
+    pub uploads: u32,
+}
+
 /// Where a request stands: nobody's uploaded yet, something arrived, or the
 /// one attempt the gate allowed came back bad.
 #[derive(Debug, Clone)]
