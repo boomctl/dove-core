@@ -376,6 +376,16 @@ impl Transfer for SelfHosted {
             .map(|(n, _, _)| n.clone())
             .filter(|n| !n.is_empty());
 
+        // Trust: surface who it's from (and their message) *before* pulling
+        // the file, not after — the whole point of the callout is deciding
+        // whether to download at all.
+        if let Some(f) = &from {
+            progress.field("from", f);
+        }
+        if let Some(m) = &message {
+            progress.field("message", m);
+        }
+
         let out_path = req
             .out
             .clone()
