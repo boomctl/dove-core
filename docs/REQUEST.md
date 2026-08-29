@@ -102,8 +102,9 @@ conditional writes:
   link with a known PIN can't hammer the upload forever (**rate-limited**).
 
 `status`/`reason` surfaced by `/rmeta` (and rendered by the CLI): `locked`,
-`rate-limited`, `expired` (window closed, no upload), `received` (a completed
-upload), `waiting` (open, untouched).
+`rate-limited`, `expired` (window closed, no upload), `revoked` (the
+requester closed it early — see below), `received` (a completed upload),
+`waiting` (open, untouched).
 
 ## The requester side (dove-core + CLI)
 
@@ -123,11 +124,58 @@ upload), `waiting` (open, untouched).
   and yields the encrypted filename; the object is fetched from S3 with the
   scoped key (`store.presign_get("req/<id>")` + fetch), decrypted with the stored
   fragment, and saved under the real filename.
+- **`SelfHosted::revoke_request(id, delete_object, progress)`** (CORE-003) —
+  close a request before it's fulfilled or expires. See "Revocation" below.
+  The `dove requests revoke` CLI command that wraps this is a later item
+  (`dove`'s build list, DOVE-003), not shipped here.
 
 The **local request ledger** (`~/.config/dove/requests.json`, honoring
 `XDG_CONFIG_HOME`) is chmod **0600** because, unlike the share ledger, it stores
 the `fragment` — the decryption key — and it is the requester's only durable copy
 of it (the link, which also carries the fragment, is handed to the other party).
+
+## Revocation (CORE-003)
+
+`revoke_request` is a **scoped-key row update + optional object delete** —
+not a new gate route, and it needs no fragment secret (the requester already
+holds the scoped IAM key and the MAC'd id, exactly what `create_request`
+needed to write the row in the first place):
+
+1. **Close the policy.** A conditional DynamoDB `update-item`
+   (`SET revoked = if_not_exists(revoked, :ts)`, gated on
+   `attribute_exists(id) AND kind = :kind`) sets a `revoked` timestamp on the
+   row, using the same scoped-key env-cred pattern as `put_request_item`. The
+   condition never inspects `uploads_remaining`/`expires_at`/`s3_key`, so
+   revoking a `waiting`, `received`, `failed` (locked/rate-limited/expired),
+   or already-`revoked` row all take the identical, successful path —
+   idempotent by construction. It rejects an id the gate never minted (or a
+   share id that landed in the same table) with `Error::NotFound` rather than
+   silently upserting a bogus row (DynamoDB's `update-item` upserts by
+   default without that condition).
+2. **Optionally delete the object.** Only when the caller passes
+   `delete_object: true` does `revoke_request` also delete `req/<id>` from
+   S3 (the scoped user already has `s3:DeleteObject`) — an explicit, separate
+   choice, never the default, since a `waiting` request has nothing to
+   delete and a `received` one may still be wanted.
+3. **Fixed order, safe retry.** The row update always runs before the
+   optional delete, never the reverse. If the row update fails, nothing
+   changed and no delete was attempted — retry the whole call. If the row
+   update succeeds but the delete fails, the policy is already closed (no
+   further upload can land) and the only remaining work is the delete, which
+   a retry with `delete_object: true` picks back up; a typed `Error::Aws`
+   names exactly that state.
+4. **Local-ledger deletion stays out of this primitive.** `revoke_request`
+   never calls `request_ledger::remove` — dropping the local record is the
+   caller's separate concern (the future `dove requests revoke` CLI).
+
+The gate's role is just recognizing the `revoked` attribute it never wrote:
+`/up` and `/done` both refuse once it's set (`{"error": "revoked"}`, 410),
+and `/rmeta` folds it into status computation as `status: "failed", reason:
+"revoked"` — ranked above `locked`/`rate-limited`/`expired`/`waiting` (the
+requester closed it on purpose, so it outranks whatever the counters/clock
+say) but below `received` (revoking a fulfilled request doesn't erase what
+already arrived, and `/done` stays idempotent for a retried/duplicate call
+even after a post-receipt revoke).
 
 ## One file per request (v1)
 
@@ -177,19 +225,31 @@ drift test; its cap-1/cap/cap+1 boundary is exercised by
 The only infra beyond a share: the gate role gains `s3:PutObject` (to presign the
 upload), the bucket CORS allows cross-origin `POST` (the browser uploads directly
 to S3), and CloudFront serves + caches `/r/*` and allows `POST` on the default
-behavior (so `POST /done` reaches the gate). All applied idempotently by
-`dove provision full`; the reuse path merges these into an existing distribution
-without disturbing its custom domain/cert.
+behavior (so `POST /done` reaches the gate). The scoped signing user's policy
+(`share_policy_full`) also grants `dynamodb:UpdateItem` alongside `PutItem`
+(CORE-003), so `revoke_request` marks a row revoked with the same scoped key
+`create_request` used to write it — never the operator's credentials. All
+applied idempotently by `dove provision full`; the reuse path merges these
+into an existing distribution without disturbing its custom domain/cert.
 
 ## Source-link audit (contract-locking tests)
 
 - `tests/browser_crypto_compat.rs` — browser→Rust container + meta byte-compat;
   served-page-equals-module drift guard.
 - `assets/test_gate.py` — MAC gating (forged id → 403), `/rmeta` status
-  computation, `/up` rate-limit ceiling + presigned POST, `/done` head-object +
-  idempotent finalize, kind-aware `/verify`.
+  computation (including revoked's priority over waiting/locked/rate-limited/
+  expired, and losing to received), `/up` rate-limit ceiling + presigned POST
+  + revoked refusal, `/done` head-object + idempotent finalize + revoked
+  refusal (and idempotent success for a revoked-after-received row),
+  kind-aware `/verify`.
 - `src/backend/self_hosted.rs` tests — `request_item_json_*` (row wire shape),
-  `request_link_format_is_locked` (link golden), `rmeta_to_status_*` (JSON → state).
+  `request_link_format_is_locked` (link golden), `rmeta_to_status_*` (JSON →
+  state, including the revoked→`Failed{reason:"revoked"}` mapping),
+  `revoke_update_*` (the revoke `update-item` wire shape, its
+  state-independent condition, and its `if_not_exists` idempotence),
+  `revoke_request_requires_full_tier`.
+- `src/provision/mod.rs` tests —
+  `share_policy_full_adds_dynamodb_putitem_and_updateitem_scoped_to_the_table`.
 - `src/request_ledger.rs` tests — record/all/get/remove round-trip and the 0600
   permission.
 - `src/provision/cloudfront.rs` tests — `merge_request_behaviors` preserves the
@@ -202,5 +262,7 @@ without disturbing its custom domain/cert.
   handling).
 - **Streaming / resumable** browser uploads to raise the 512 MiB ceiling on
   constrained devices (`BUILD_LIST.md` CORE-008).
-- **Request revocation** before expiry (`BUILD_LIST.md` CORE-003).
+- **`dove requests revoke`**, the CLI command wrapping `revoke_request` (the
+  `dove` build list's DOVE-003) — the core primitive shipped here, the
+  command doesn't yet.
 - Push/background notification of fulfilment — the CLI is on-demand pull only.

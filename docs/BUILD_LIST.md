@@ -24,7 +24,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 | 0 | CORE-000 ✅ done | Source-aligned request documentation | Safe planning |
 | 1 | CORE-001 ✅ done | Honest one-file request and PIN boundaries | DOVE-001 |
 | 2 | CORE-002 ✅ done | Request browser preflight and bounded memory story | Safer uploads |
-| 3 | CORE-003 | Request revoke/lifecycle API | DOVE-003 |
+| 3 | CORE-003 ✅ done | Request revoke/lifecycle API | DOVE-003 |
 | 4 | CORE-004 | Typed provision and destroy plans | DOVE-004, DOVE-007 |
 | 5 | CORE-005 | Reusable named input source | DOVE-005 |
 | 6 | CORE-006 | Versioned backend helper protocol | DOVE-008 |
@@ -82,7 +82,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 
 ## CORE-003 — Add request revocation and lifecycle primitives
 
-**Priority:** P1
+**Priority:** P1 — **✅ DONE:** `SelfHosted::revoke_request(id, delete_object, progress)` marks the row revoked via a scoped-key, idempotent, conditional DynamoDB `update-item` (never `request_ledger::remove`); the gate's `/up`/`/done` refuse and `/rmeta` reports `status: "failed", reason: "revoked"` (ranked above locked/rate-limited/expired/waiting, below received). See `docs/REQUEST.md`'s "Revocation" section.
 
 **Problem:** the current core can create, inspect, and collect a request but cannot intentionally close it before expiry.
 

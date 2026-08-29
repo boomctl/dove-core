@@ -448,6 +448,65 @@ impl SelfHosted {
         })
     }
 
+    /// Revoke a request before it's fulfilled or expires. Two independent
+    /// steps:
+    ///
+    /// 1. Mark the row revoked ([`Self::mark_request_revoked`]) — this alone
+    ///    closes the gate's policy: afterward `/up` can't hand out a new
+    ///    upload grant and `/done` can't finalize one (see `assets/gate.py`).
+    ///    No fragment secret is involved; the scoped IAM key plus the MAC'd
+    ///    id are all this needs — same as [`Self::put_request_item`].
+    /// 2. Only when `delete_object` is `true`, also delete the uploaded
+    ///    object (`req/<id>`) from S3 — an explicit, separate choice, never
+    ///    the default, since a caller revoking a `waiting` request has
+    ///    nothing to delete and a caller revoking a `received` one may still
+    ///    want the file.
+    ///
+    /// Idempotent for every state a request can be in — `waiting`,
+    /// `received`, `failed` (locked/rate-limited/expired), and
+    /// already-`revoked` all succeed — because step 1's condition never
+    /// inspects request state (see [`revoke_update`]) and S3's
+    /// `DeleteObject` on a missing key is itself a no-op success. Revoking
+    /// an id the gate never minted (or a typo) still fails, with
+    /// [`Error::NotFound`].
+    ///
+    /// The two steps always run in this fixed order (never reversed), so a
+    /// failure is always safe to retry with the same arguments: if the row
+    /// update fails, nothing has changed and no delete was attempted — retry
+    /// the whole call. If the row update succeeds but the delete fails, the
+    /// policy is already closed (no further upload can land at `req/<id>`),
+    /// and the only remaining work is the delete — retrying with
+    /// `delete_object: true` picks that back up; it can never "undo" a
+    /// revoke, since a repeat row-update is itself a no-op.
+    pub fn revoke_request(&self, id: &str, delete_object: bool, p: &dyn Progress) -> Result<()> {
+        if !self.cfg.is_full() {
+            return Err(Error::Config(
+                "dove requests revoke needs the full tier (a gate + DynamoDB table) — \
+                 provision it with `dove provision full`."
+                    .into(),
+            ));
+        }
+
+        p.step("revoking request");
+        self.mark_request_revoked(id)?;
+        p.done("revoking request");
+
+        if delete_object {
+            p.step("deleting uploaded object");
+            let store = self.store()?;
+            store.delete_object(&format!("req/{id}")).map_err(|e| {
+                Error::Aws(format!(
+                    "the request is revoked (no further uploads are possible), but deleting \
+                     the uploaded object failed: {e} — retry with the object-delete option to \
+                     finish removing it"
+                ))
+            })?;
+            p.done("deleting uploaded object");
+        }
+
+        Ok(())
+    }
+
     /// Write the request's row to DynamoDB using the same scoped-key pattern
     /// as [`Self::put_policy_item`] — the operator's `dove request` never
     /// needs elevated credentials either.
@@ -489,6 +548,56 @@ impl SelfHosted {
             )));
         }
         Ok(())
+    }
+
+    /// Mark a request row revoked in DynamoDB, using the same scoped-key
+    /// env-cred pattern as [`Self::put_request_item`] — never the operator's
+    /// credentials. A conditional `update-item`, not a `put-item`: it edits
+    /// only the `revoked` attribute (see [`revoke_update`] for why that's
+    /// both idempotent and race-safe against a concurrent `/up`/`/done`), and
+    /// its condition turns "no such row" or "not a request row" into
+    /// [`Error::NotFound`] instead of silently upserting a bogus item.
+    fn mark_request_revoked(&self, id: &str) -> Result<()> {
+        let table = self
+            .cfg
+            .table
+            .as_ref()
+            .ok_or_else(|| Error::Config("no table in config".into()))?;
+        let upd = revoke_update(id, now_epoch());
+        let secrets = crate::secrets::Secrets::load()
+            .map_err(|e| Error::Config(format!("loading scoped credentials: {e}")))?;
+        let mut cmd = Command::new("aws");
+        cmd.env("AWS_ACCESS_KEY_ID", &secrets.access_key_id)
+            .env("AWS_SECRET_ACCESS_KEY", &secrets.secret_access_key)
+            .env("AWS_DEFAULT_REGION", &self.cfg.region);
+        cmd.args([
+            "dynamodb",
+            "update-item",
+            "--table-name",
+            table,
+            "--key",
+            &upd.key.to_string(),
+            "--update-expression",
+            upd.update_expression,
+            "--condition-expression",
+            upd.condition_expression,
+            "--expression-attribute-values",
+            &upd.expression_attribute_values.to_string(),
+        ]);
+        let out = cmd
+            .output()
+            .map_err(|e| Error::Aws(format!("running aws dynamodb update-item: {e}")))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("ConditionalCheckFailedException") {
+            return Err(Error::NotFound);
+        }
+        Err(Error::Aws(format!(
+            "revoking the request failed: {}",
+            stderr.trim()
+        )))
     }
 
     /// Disable the full-tier gate: reserved concurrency 0, so every request
@@ -905,6 +1014,49 @@ fn request_item_json(
 /// assembly is testable without minting a real id/fragment.
 fn request_link(gate: &str, id: &str, fragment: &str) -> String {
     format!("{gate}/r/{id}#{fragment}")
+}
+
+/// The pieces of a DynamoDB `update-item` call — separate from
+/// [`request_item_json`]'s single `--item` blob because `update-item` takes
+/// its key, expressions, and values as distinct CLI arguments.
+struct RevokeUpdate {
+    key: serde_json::Value,
+    update_expression: &'static str,
+    condition_expression: &'static str,
+    expression_attribute_values: serde_json::Value,
+}
+
+/// Build the `update-item` call that marks a request row revoked (CORE-003)
+/// — the pure core of [`SelfHosted::mark_request_revoked`], split out so the
+/// exact wire shape is testable without shelling out to `aws`. Two
+/// properties make revoking safe under concurrent gate activity and every
+/// request lifecycle state:
+///
+/// - `SET revoked = if_not_exists(revoked, :ts)` touches only the `revoked`
+///   attribute, so it can never race-clobber a concurrent `/up`'s
+///   `upload_attempts` bump or `/done`'s `s3_key`/`uploads_remaining` write
+///   — the same "partial SET, not an item overwrite" idiom `assets/gate.py`
+///   already uses for those counters. `if_not_exists` also means a repeat
+///   revoke keeps the *first* revoke's timestamp instead of sliding it
+///   forward: idempotent by construction, not by catching a duplicate.
+/// - The condition — `attribute_exists(id) AND kind = :kind` — never
+///   inspects `uploads_remaining`, `expires_at`, `s3_key`, or `revoked`
+///   itself, so revoking a `waiting`, `received`, `failed`, `expired`, or
+///   already-`revoked` row all take the same path and succeed. It still
+///   rejects an id `update-item` would otherwise silently upsert (a
+///   typo'd/unknown id has no `id` attribute to match `attribute_exists`)
+///   and keeps this from ever touching a share row that happens to land on
+///   the same id space (share rows carry no `kind` attribute at all).
+fn revoke_update(id: &str, revoked_at: u64) -> RevokeUpdate {
+    RevokeUpdate {
+        key: serde_json::json!({"id": {"S": id}}),
+        update_expression: "SET revoked = if_not_exists(revoked, :ts)",
+        condition_expression: "attribute_exists(id) AND kind = :kind",
+        expression_attribute_values: serde_json::json!({
+            ":ts": {"N": revoked_at.to_string()},
+            ":kind": {"S": "request"},
+        }),
+    }
 }
 
 /// GET the gate's `/rmeta/<id>` and return the raw JSON body. Shared by
@@ -1378,6 +1530,88 @@ mod tests {
         assert_eq!(link, "https://share.example.com/r/abc123#AAECAwQFBg");
     }
 
+    /// CORE-003: the revoke update-item wire shape — key, expressions, and
+    /// values — matches the contract `assets/gate.py` relies on (a bare
+    /// `revoked` attribute it can check `"revoked" in item` for).
+    #[test]
+    fn revoke_update_matches_the_wire_contract() {
+        let upd = revoke_update("abc123", 1_700_000_000);
+        assert_eq!(upd.key, serde_json::json!({"id": {"S": "abc123"}}));
+        assert_eq!(
+            upd.update_expression,
+            "SET revoked = if_not_exists(revoked, :ts)"
+        );
+        assert_eq!(
+            upd.condition_expression,
+            "attribute_exists(id) AND kind = :kind"
+        );
+        assert_eq!(
+            upd.expression_attribute_values,
+            serde_json::json!({
+                ":ts": {"N": "1700000000"},
+                ":kind": {"S": "request"},
+            })
+        );
+    }
+
+    /// CORE-003 idempotence: `SET revoked = if_not_exists(revoked, :ts)`
+    /// means a second revoke (with a later timestamp) must not move the
+    /// stored value forward — modeling exactly the semantics DynamoDB gives
+    /// that expression, the same way `assets/test_gate.py`'s `FakeDdb`
+    /// models `if_not_exists(pin_attempts, :z) + :one` for the counters.
+    #[test]
+    fn revoke_update_is_idempotent_and_keeps_the_first_timestamp() {
+        fn apply_if_not_exists_set(
+            item: &mut serde_json::Value,
+            attr: &str,
+            val: &serde_json::Value,
+        ) {
+            if item.get(attr).is_none() {
+                item[attr] = val.clone();
+            }
+        }
+
+        let mut item = serde_json::json!({"id": {"S": "abc123"}, "kind": {"S": "request"}});
+
+        let first = revoke_update("abc123", 1_000);
+        apply_if_not_exists_set(
+            &mut item,
+            "revoked",
+            &first.expression_attribute_values[":ts"],
+        );
+        assert_eq!(item["revoked"], serde_json::json!({"N": "1000"}));
+
+        let second = revoke_update("abc123", 2_000);
+        apply_if_not_exists_set(
+            &mut item,
+            "revoked",
+            &second.expression_attribute_values[":ts"],
+        );
+        assert_eq!(
+            item["revoked"],
+            serde_json::json!({"N": "1000"}),
+            "a repeat revoke must not slide the timestamp forward"
+        );
+    }
+
+    /// CORE-003: the condition never inspects `uploads_remaining`,
+    /// `expires_at`, `s3_key`, or `revoked` — only that the row exists and is
+    /// a request — so revoking a `waiting`, `received`, `failed`/`expired`,
+    /// or already-`revoked` row all take the identical, successful path.
+    #[test]
+    fn revoke_update_condition_does_not_depend_on_request_lifecycle_state() {
+        let upd = revoke_update("abc123", 1_000);
+        for field in ["uploads_remaining", "expires_at", "s3_key", "revoked"] {
+            assert!(
+                !upd.condition_expression.contains(field),
+                "condition must not gate on {field}: {}",
+                upd.condition_expression
+            );
+        }
+        assert!(upd.condition_expression.contains("attribute_exists(id)"));
+        assert!(upd.condition_expression.contains("kind = :kind"));
+    }
+
     #[test]
     fn rmeta_to_status_waiting_when_status_absent_or_waiting() {
         let secret = [1u8; 32];
@@ -1397,6 +1631,18 @@ mod tests {
         let secret = [1u8; 32];
         let status = rmeta_to_status(r#"{"status":"failed","reason":"expired"}"#, &secret);
         assert!(matches!(status, RequestStatus::Failed { reason } if reason == "expired"));
+    }
+
+    /// CORE-003: the gate's `/rmeta` reports a revoked request the same way
+    /// it reports any other terminal failure (`assets/gate.py`'s
+    /// `_rmeta`) — `rmeta_to_status` needs no new branch to carry it through,
+    /// but the mapping is locked here so a future refactor can't silently
+    /// special-case (and mishandle) "revoked".
+    #[test]
+    fn rmeta_to_status_revoked_maps_to_failed_with_reason_revoked() {
+        let secret = [1u8; 32];
+        let status = rmeta_to_status(r#"{"status":"failed","reason":"revoked"}"#, &secret);
+        assert!(matches!(status, RequestStatus::Failed { reason } if reason == "revoked"));
     }
 
     #[test]
@@ -1498,6 +1744,29 @@ mod tests {
                 },
                 &crate::progress::Silent,
             )
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains("full tier"), "{err}");
+    }
+
+    /// CORE-003: `revoke_request` needs the same full-tier gate + table as
+    /// `create_request` — proven the same way, before any AWS call is
+    /// attempted (there's no table to shell `aws` against otherwise).
+    #[test]
+    fn revoke_request_requires_full_tier() {
+        let cfg = SelfHostedConfig {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            profile: None,
+            endpoint: None,
+            table: None,
+            gate_url: None, // not full tier
+            distribution_id: None,
+        };
+        let backend = Backend::self_hosted("default", &cfg).unwrap();
+        let sh = SelfHosted::from_backend(&backend).unwrap();
+        let err = sh
+            .revoke_request("abc123", false, &crate::progress::Silent)
             .unwrap_err();
         assert!(matches!(err, Error::Config(_)));
         assert!(err.to_string().contains("full tier"), "{err}");

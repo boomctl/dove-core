@@ -18,6 +18,14 @@ File-request (upload) routes — a request row carries kind="request":
 
 /verify is shared by both and is kind-aware. The gate never sees the decryption
 key — that rides the URL fragment, which browsers and HTTP clients never send.
+
+Revocation (CORE-003) is not a route: dove-core's `revoke_request` marks a
+request row revoked directly with a scoped-key DynamoDB `update-item` (see
+`dove-core`'s `src/backend/self_hosted.rs`). This gate only has to recognize
+the resulting `revoked` attribute — `/up` and `/done` refuse once it's set,
+and `/rmeta` reports it as `status: "failed", reason: "revoked"` — no new
+route, no fragment secret involved.
+
 Environment: BUCKET, TABLE.
 """
 
@@ -349,13 +357,19 @@ def _rmeta(request_id):
     upload_attempts = int(item.get("upload_attempts", {}).get("N", "0"))
     expires_at = int(item["expires_at"]["N"])
     received = "s3_key" in item
+    revoked = "revoked" in item
     locked = pin_attempts >= MAX_PIN_ATTEMPTS
 
-    # Status, in strict priority order (a received file wins over any failure;
-    # failures rank locked > rate-limited > expired).
+    # Status, in strict priority order (a received file wins over any
+    # failure — revoking after receipt doesn't erase what already arrived;
+    # revoked outranks every other failure since the requester closed it on
+    # purpose, regardless of what the counters/clock say; remaining failures
+    # rank locked > rate-limited > expired).
     reason = None
     if received:
         status = "received"
+    elif revoked:
+        status, reason = "failed", "revoked"
     elif pin_attempts >= MAX_PIN_ATTEMPTS:
         status, reason = "failed", "locked"
     elif upload_attempts >= MAX_UPLOAD_ATTEMPTS:
@@ -397,6 +411,14 @@ def _up(request_id, pin):
     item = _ddb.get_item(TableName=TABLE, Key={"id": {"S": request_id}}).get("Item")
     if not item or item.get("kind", {}).get("S") != "request":
         return _resp(404, json.dumps({"error": "not found"}), "application/json", _CORS)
+    # A revoked request never gets a new upload grant, no matter what the
+    # counters/clock otherwise say (CORE-003). Checked before the generic
+    # "gone" conditions below so the response names the actual reason — but
+    # only when nothing has been received yet: once a file has landed, the
+    # "already received" case below is the accurate reason (matches /rmeta,
+    # where a received file also wins over a later revoke).
+    if "revoked" in item and "s3_key" not in item:
+        return _resp(410, json.dumps({"error": "revoked"}), "application/json", _CORS)
     if (
         int(item["expires_at"]["N"]) <= now
         or "s3_key" in item  # already received
@@ -447,6 +469,15 @@ def _done(request_id, pin, body_meta):
     item = _ddb.get_item(TableName=TABLE, Key={"id": {"S": request_id}}).get("Item")
     if not item or item.get("kind", {}).get("S") != "request":
         return _resp(404, json.dumps({"error": "not found"}), "application/json", _CORS)
+    # A revoked request can't be finalized for the first time, even if an
+    # upload somehow landed at req/<id> before the revoke took effect
+    # (CORE-003) — but once it HAS been recorded received, a revoke made
+    # afterward must not turn a retried/duplicate /done into a failure: the
+    # idempotent-success path below already handles that case correctly, so
+    # only refuse here when nothing has been received yet (matches /rmeta,
+    # where received also wins over a later revoke).
+    if "revoked" in item and "s3_key" not in item:
+        return _resp(410, json.dumps({"error": "revoked"}), "application/json", _CORS)
 
     # Same PIN gate as /up (the id is already MAC-gated).
     gate = _pin_gate(request_id, item, pin)

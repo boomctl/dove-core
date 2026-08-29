@@ -184,7 +184,7 @@ class GateTest(unittest.TestCase):
 
     def request_row(self, rid, pin=None, uploads_remaining=1, expires_in=3600,
                     pin_attempts=0, upload_attempts=0, s3_key=None, upload_meta=None,
-                    size=None, meta="trustblob"):
+                    size=None, meta="trustblob", revoked=None):
         item = {
             "id": S(rid),
             "kind": S("request"),
@@ -203,6 +203,10 @@ class GateTest(unittest.TestCase):
             item["upload_meta"] = S(upload_meta)
         if size is not None:
             item["size"] = N(size)
+        if revoked is not None:
+            # dove-core's `revoke_request` sets this with a scoped-key
+            # `update-item` (CORE-003) — the gate only ever reads it.
+            item["revoked"] = N(revoked)
         self.ddb.put(item)
         return item
 
@@ -338,6 +342,51 @@ class RmetaTest(GateTest):
         body = self.json_body(self.call("rmeta", rid))
         self.assertEqual(body["status"], "received")
 
+    # --- CORE-003: revocation --------------------------------------------
+
+    def test_revoked(self):
+        rid = mint_id()
+        self.request_row(rid, revoked=self.now)
+        body = self.json_body(self.call("rmeta", rid))
+        self.assertEqual(body["status"], "failed")
+        self.assertEqual(body["reason"], "revoked")
+        # No fragment secret is involved in recognizing revocation.
+        self.assertNotIn("fragment", body)
+
+    def test_revoked_wins_over_waiting(self):
+        rid = mint_id()
+        self.request_row(rid, revoked=self.now)  # otherwise plain "waiting"
+        body = self.json_body(self.call("rmeta", rid))
+        self.assertEqual(body["status"], "failed")
+        self.assertEqual(body["reason"], "revoked")
+
+    def test_revoked_wins_over_expired(self):
+        rid = mint_id()
+        self.request_row(rid, expires_in=-10, revoked=self.now)
+        body = self.json_body(self.call("rmeta", rid))
+        self.assertEqual(body["status"], "failed")
+        self.assertEqual(body["reason"], "revoked")
+
+    def test_revoked_wins_over_locked_and_rate_limited(self):
+        rid = mint_id()
+        self.request_row(
+            rid,
+            pin="1234",
+            pin_attempts=gate.MAX_PIN_ATTEMPTS,
+            upload_attempts=gate.MAX_UPLOAD_ATTEMPTS,
+            revoked=self.now,
+        )
+        body = self.json_body(self.call("rmeta", rid))
+        self.assertEqual(body["status"], "failed")
+        self.assertEqual(body["reason"], "revoked")
+
+    def test_received_wins_over_revoked(self):
+        # Revoking after receipt doesn't erase what already arrived.
+        rid = mint_id()
+        self.request_row(rid, s3_key=f"req/{rid}", upload_meta="nm", size=9, revoked=self.now)
+        body = self.json_body(self.call("rmeta", rid))
+        self.assertEqual(body["status"], "received")
+
 
 # --- /up -------------------------------------------------------------------
 
@@ -406,6 +455,23 @@ class UpTest(GateTest):
         resp = self.call("up", sid)
         self.assertEqual(resp["statusCode"], 404)
 
+    def test_revoked_is_refused_even_with_correct_pin(self):
+        # CORE-003: a revoked request never hands out a new upload grant, no
+        # fragment secret involved in the refusal.
+        rid = mint_id()
+        self.request_row(rid, pin="1234", revoked=self.now)
+        resp = self.call("up", rid, pin="1234")
+        self.assertEqual(resp["statusCode"], 410)
+        self.assertEqual(self.json_body(resp)["error"], "revoked")
+        self.assertEqual(len(self.s3.posts), 0, "no presigned POST handed out")
+
+    def test_revoked_no_pin_request_is_refused(self):
+        rid = mint_id()
+        self.request_row(rid, revoked=self.now)  # no pin
+        resp = self.call("up", rid)
+        self.assertEqual(resp["statusCode"], 410)
+        self.assertEqual(self.json_body(resp)["error"], "revoked")
+
 
 # --- /done -----------------------------------------------------------------
 
@@ -449,6 +515,29 @@ class DoneTest(GateTest):
     def test_missing_row_is_404(self):
         resp = self.call("done", mint_id(), body=json.dumps({"upload_meta": "nm"}), method="POST")
         self.assertEqual(resp["statusCode"], 404)
+
+    def test_revoked_is_refused_even_if_the_object_landed(self):
+        # CORE-003: a revoked request can't be finalized even if an upload
+        # somehow reached req/<id> before the revoke took effect — the row
+        # must not be recorded "received" behind the requester's back.
+        rid = mint_id()
+        self.request_row(rid, revoked=self.now)
+        self.s3.objects[f"req/{rid}"] = 5000
+        resp = self.call("done", rid, body=json.dumps({"upload_meta": "nm"}), method="POST")
+        self.assertEqual(resp["statusCode"], 410)
+        self.assertEqual(self.json_body(resp)["error"], "revoked")
+        self.assertNotIn("s3_key", self.ddb.items[rid])
+        self.assertEqual(int(self.ddb.items[rid]["uploads_remaining"]["N"]), 1)
+
+    def test_revoked_after_already_received_is_idempotent_success(self):
+        # Revoking a fulfilled request must not turn its already-successful
+        # /done into a failure on a retried/duplicate call.
+        rid = mint_id()
+        self.request_row(rid, s3_key=f"req/{rid}", upload_meta="nm", size=9, revoked=self.now)
+        self.s3.objects[f"req/{rid}"] = 9
+        resp = self.call("done", rid, body=json.dumps({"upload_meta": "OTHER"}), method="POST")
+        self.assertEqual(resp["statusCode"], 200)
+        self.assertTrue(self.json_body(resp)["ok"])
 
 
 # --- /verify regression (share) + kind-aware (request) ---------------------

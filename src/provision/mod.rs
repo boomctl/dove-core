@@ -674,12 +674,14 @@ pub fn share_policy(bucket: &str) -> String {
 }
 
 /// The full-tier signing policy: everything `share_policy` grants, plus
-/// `dynamodb:PutItem` on the gate table — so `dove share` registers a share's
-/// access policy with its own scoped key, never the operator's credentials.
-/// (Provisioning still uses the operator profile; that's the rare, gated part.)
+/// `dynamodb:PutItem`/`UpdateItem` on the gate table — so `dove share`/`dove
+/// request` register a share's or request's row with their own scoped key,
+/// never the operator's credentials, and `dove requests revoke` (CORE-003)
+/// can mark a request row revoked the same way. (Provisioning still uses the
+/// operator profile; that's the rare, gated part.)
 pub fn share_policy_full(bucket: &str, region: &str, account: &str, table: &str) -> String {
     format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::{bucket}/*"}},{{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::{bucket}"}},{{"Effect":"Allow","Action":"dynamodb:PutItem","Resource":"arn:aws:dynamodb:{region}:{account}:table/{table}"}}]}}"#
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::{bucket}/*"}},{{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::{bucket}"}},{{"Effect":"Allow","Action":["dynamodb:PutItem","dynamodb:UpdateItem"],"Resource":"arn:aws:dynamodb:{region}:{account}:table/{table}"}}]}}"#
     )
 }
 
@@ -752,13 +754,18 @@ mod tests {
     }
 
     #[test]
-    fn share_policy_full_adds_dynamodb_putitem_scoped_to_the_table() {
+    fn share_policy_full_adds_dynamodb_putitem_and_updateitem_scoped_to_the_table() {
         let p = share_policy_full("dove-shares-123", "us-east-1", "123", "dove-shares-123");
         assert!(p.contains("s3:PutObject")); // still grants everything share_policy does
         assert!(p.contains("s3:ListBucket"));
-        assert!(p.contains("dynamodb:PutItem")); // so `dove share` writes the policy row itself
+        // PutItem: `dove share`/`dove request` write their row. UpdateItem:
+        // `dove requests revoke` (CORE-003) marks a request row revoked —
+        // both with the scoped key, never the operator's credentials.
+        assert!(p.contains("dynamodb:PutItem"));
+        assert!(p.contains("dynamodb:UpdateItem"));
         assert!(p.contains("arn:aws:dynamodb:us-east-1:123:table/dove-shares-123"));
-        // Still least-privilege: PutItem only, on the one table, no account-wide grant.
+        // Still least-privilege: PutItem/UpdateItem only, on the one table, no
+        // account-wide grant.
         assert!(!p.contains("dynamodb:*"));
         assert!(!p.contains("\"Resource\":\"*\""));
     }
