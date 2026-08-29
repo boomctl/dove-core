@@ -114,3 +114,16 @@ export async function encryptMeta(plaintextBytes, secretBytes) {
   blob.set(ct, 12);
   return bytesToB64url(blob);
 }
+
+// Pure boundary check for the request page's client-side size preflight
+// (BUILD_LIST CORE-002): does `size` exceed `maxUpload`? Deliberately kept out
+// of encrypt/encryptMeta/b64urlToBytes/bytesToB64url above so it never affects
+// dove-core's drift test (tests/browser_crypto_compat.rs), which pins only
+// those four. The request page (dove-site RequestSurface.astro) keeps a
+// text-identical, non-exported copy of this function; keep both in sync. The
+// boundary (cap-1 allowed, cap allowed, cap+1 rejected) is exercised by
+// assets/byte-compat-harness.mjs and asserted in
+// tests/browser_crypto_compat.rs so it's tested, not just eyeballed.
+export function exceedsUploadCap(size, maxUpload) {
+  return size > maxUpload;
+}

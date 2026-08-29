@@ -23,7 +23,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 |---:|---|---|---|
 | 0 | CORE-000 ✅ done | Source-aligned request documentation | Safe planning |
 | 1 | CORE-001 ✅ done | Honest one-file request and PIN boundaries | DOVE-001 |
-| 2 | CORE-002 | Request browser preflight and bounded memory story | Safer uploads |
+| 2 | CORE-002 ✅ done | Request browser preflight and bounded memory story | Safer uploads |
 | 3 | CORE-003 | Request revoke/lifecycle API | DOVE-003 |
 | 4 | CORE-004 | Typed provision and destroy plans | DOVE-004, DOVE-007 |
 | 5 | CORE-005 | Reusable named input source | DOVE-005 |
@@ -65,7 +65,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 
 ## CORE-002 — Fail request uploads before buffering unsupported files
 
-**Priority:** P0
+**Priority:** P0 — **✅ DONE:** `/rmeta` now returns `max_upload`; the page reads it and rejects an oversized file at selection and again before requesting an upload grant, with an accessible error and no `arrayBuffer`/`/up`/S3/`/done` call. Boundary (cap-1/cap/cap+1) tested via `assets/byte-compat-harness.mjs` + `tests/browser_crypto_compat.rs`.
 
 **Problem:** the request page calls `file.arrayBuffer()` before the 512 MiB S3 policy rejects an oversized upload. That can consume substantial memory and fails too late.
 

@@ -375,6 +375,11 @@ def _rmeta(request_id):
         "locked": locked,
         "status": status,
         "reason": reason,
+        # The same ceiling baked into the /up presigned POST's
+        # content-length-range, so the browser can reject an oversized file
+        # before ever reading it into memory (CORE-002) instead of drifting
+        # from a hardcoded copy of the limit.
+        "max_upload": MAX_UPLOAD,
     }
     if received:
         # The filename blob the uploader sealed (encrypted client-side) and the

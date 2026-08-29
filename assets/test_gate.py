@@ -282,6 +282,9 @@ class RmetaTest(GateTest):
         self.assertEqual(body["meta"], "trustblob")
         self.assertNotIn("name_meta", body)
         self.assertNotIn("size", body)
+        # The browser's client-side size preflight (CORE-002) reads this
+        # instead of hardcoding a copy of the limit that could drift.
+        self.assertEqual(body["max_upload"], gate.MAX_UPLOAD)
 
     def test_received(self):
         rid = mint_id()
@@ -291,6 +294,21 @@ class RmetaTest(GateTest):
         self.assertIsNone(body["reason"])
         self.assertEqual(body["name_meta"], "namemeta")
         self.assertEqual(body["size"], 4242)
+        self.assertEqual(body["max_upload"], gate.MAX_UPLOAD)
+
+    def test_max_upload_present_regardless_of_status(self):
+        # /rmeta must surface the cap in every branch (waiting/received/failed)
+        # since the browser needs it before it knows which state it's in.
+        for kwargs in (
+            {"pin": "1234"},
+            {"pin_attempts": gate.MAX_PIN_ATTEMPTS},
+            {"upload_attempts": gate.MAX_UPLOAD_ATTEMPTS},
+            {"expires_in": -10},
+        ):
+            rid = mint_id()
+            self.request_row(rid, **kwargs)
+            body = self.json_body(self.call("rmeta", rid))
+            self.assertEqual(body["max_upload"], gate.MAX_UPLOAD, kwargs)
 
     def test_failed_locked(self):
         rid = mint_id()

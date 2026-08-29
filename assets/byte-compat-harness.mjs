@@ -11,7 +11,7 @@
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encrypt, encryptMeta } from './request-crypto.mjs';
+import { encrypt, encryptMeta, exceedsUploadCap } from './request-crypto.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixturePath = join(here, '..', 'tests', 'fixtures', 'browser-crypto-fixture.json');
@@ -58,6 +58,20 @@ const metaObj = { name: 'q3 report.pdf' };
 const metaPlaintext = JSON.stringify(metaObj);
 const metaBlob = await encryptMeta(new TextEncoder().encode(metaPlaintext), key);
 
+// CORE-002 boundary: exceedsUploadCap must allow cap-1 and cap exactly, and
+// reject cap+1. `cap` mirrors gate.py's real MAX_UPLOAD (512 MiB) so the
+// fixture reads meaningfully, though the pure comparison doesn't depend on
+// the actual value. The Rust test recomputes `(n) > cap` independently and
+// asserts it agrees with what this JS function produced, so a regression
+// (e.g. an accidental `>=`) is caught rather than merely eyeballed.
+const uploadCap = 512 * 1024 * 1024;
+const uploadCapBoundary = {
+  cap: uploadCap,
+  cap_minus_one: exceedsUploadCap(uploadCap - 1, uploadCap),
+  cap_exact: exceedsUploadCap(uploadCap, uploadCap),
+  cap_plus_one: exceedsUploadCap(uploadCap + 1, uploadCap),
+};
+
 mkdirSync(dirname(fixturePath), { recursive: true });
 writeFileSync(
   fixturePath,
@@ -69,6 +83,7 @@ writeFileSync(
       cases: encodedCases,
       meta_plaintext_utf8: metaPlaintext,
       meta_blob_b64url: metaBlob,
+      upload_cap_boundary: uploadCapBoundary,
     },
     null,
     2,
@@ -77,5 +92,6 @@ writeFileSync(
 console.log(
   `wrote ${fixturePath} (${encodedCases.length} container cases: ` +
     encodedCases.map((c) => `${c.label}=${c.container_hex.length / 2}B`).join(', ') +
-    `, meta ${metaBlob.length} chars)`,
+    `, meta ${metaBlob.length} chars, upload cap boundary: ` +
+    `${uploadCapBoundary.cap_minus_one}/${uploadCapBoundary.cap_exact}/${uploadCapBoundary.cap_plus_one})`,
 );

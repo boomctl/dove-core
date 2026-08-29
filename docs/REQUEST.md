@@ -55,7 +55,9 @@ DynamoDB/S3 touch (`meta`, `verify`, `dl`, `rmeta`, `up`, `done`):
   (the page is share-agnostic; the id is read client-side).
 - **`GET /rmeta/<id>`** — the request's policy + state as JSON, free. Returns the
   encrypted `meta` (from/message/desc), `expires_at`, `uploads_remaining`,
-  `pin_required`, `locked`, and a computed `status` — `waiting` | `received`
+  `pin_required`, `locked`, `max_upload` (the gate's `MAX_UPLOAD`, 512 MiB —
+  so the page's client-side size preflight reads the cap instead of a copy
+  that could drift), and a computed `status` — `waiting` | `received`
   (with `name_meta` + `size`) | `failed` (with a `reason`). Status order:
   received → locked → rate-limited → expired → waiting. Read by both the upload
   page and `dove requests`.
@@ -155,6 +157,20 @@ explicit "Encrypt & send" click encrypts the chosen file into the container,
 /done` with the encrypted filename. Nothing uploads on page open or PIN check.
 Its unfurl uses a distinct `og-request.png` card so a request link previews
 differently from a share.
+
+**Client-side size preflight (CORE-002):** before `arrayBuffer`/encryption or
+requesting an upload grant, the page compares the chosen file's size against
+`max_upload` from `/rmeta` (checked both at file selection and again right
+before the `/up` request). An oversized file never reaches `arrayBuffer`,
+`/up`, S3, or `/done`, is never counted against `upload_attempts`, and shows an
+accessible (`role="alert"`) error naming the exact cap before returning focus
+to the file control. The S3 presigned POST's `content-length-range` stays as
+defense in depth for anything that bypasses the browser check. The decision
+itself is the pure comparison `exceedsUploadCap(size, maxUpload)`, kept in
+`assets/request-crypto.mjs` (and mirrored, non-exported, in the page) outside
+`encrypt`/`encryptMeta`/`b64urlToBytes`/`bytesToB64url` so it can't affect the
+drift test; its cap-1/cap/cap+1 boundary is exercised by
+`assets/byte-compat-harness.mjs` and asserted in `tests/browser_crypto_compat.rs`.
 
 ## Provisioning
 

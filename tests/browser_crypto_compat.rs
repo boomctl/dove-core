@@ -23,6 +23,13 @@
 //!
 //! The fixture is committed, so (1) runs without Node; regenerate it after any
 //! change to the browser crypto with `node assets/byte-compat-harness.mjs`.
+//!
+//! A third test, `upload_cap_boundary_matches_plain_comparison`, covers the
+//! CORE-002 client-side size preflight: the fixture's `upload_cap_boundary`
+//! field records what the browser's `exceedsUploadCap` (request-crypto.mjs)
+//! produced at cap-1/cap/cap+1, and this test independently recomputes the
+//! same plain `>` comparison in Rust and asserts they agree — so the boundary
+//! is actually tested, not just asserted by eye.
 
 use dove_core::crypto;
 use dove_core::provision::gate::REQUEST_PAGE;
@@ -141,4 +148,57 @@ fn served_page_crypto_matches_canonical_module() {
              dist/share/request/index.html to assets/request.html.",
         );
     }
+}
+
+/// CORE-002: the request page must reject a file over the gate's `max_upload`
+/// (from `/rmeta`) before ever calling `arrayBuffer`/encrypting/`/up`. The
+/// decision is a pure `size > cap` comparison (`exceedsUploadCap` in
+/// request-crypto.mjs and its text-identical copy in RequestSurface.astro).
+/// The fixture records what the JS function produced at cap-1/cap/cap+1; this
+/// test recomputes the same comparison independently in Rust so a boundary
+/// bug (e.g. `>=` instead of `>`, which would wrongly reject a file of
+/// exactly `max_upload` bytes) fails a real assertion instead of relying on
+/// eyeballing the JS.
+#[test]
+fn upload_cap_boundary_matches_plain_comparison() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/browser-crypto-fixture.json");
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "read {}: {e}\nRegenerate it with: node assets/byte-compat-harness.mjs",
+            path.display()
+        )
+    });
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("fixture is JSON");
+    let b = &v["upload_cap_boundary"];
+    let cap = b["cap"].as_u64().expect("cap present");
+    assert!(
+        cap > 0,
+        "fixture cap must be nonzero for cap-1 to be meaningful"
+    );
+
+    let js_cap_minus_one = b["cap_minus_one"].as_bool().expect("cap_minus_one present");
+    let js_cap_exact = b["cap_exact"].as_bool().expect("cap_exact present");
+    let js_cap_plus_one = b["cap_plus_one"].as_bool().expect("cap_plus_one present");
+
+    // Independent Rust computation of the identical comparison. Sizes are
+    // computed before comparing (rather than inlined as `(cap - 1) > cap`) so
+    // clippy doesn't mistake this deliberate boundary check for an
+    // always-false overflow-check idiom.
+    let exceeds = |size: u64| size > cap;
+    let size_cap_minus_one = cap - 1;
+    let size_cap_plus_one = cap + 1;
+    let rust_cap_minus_one = exceeds(size_cap_minus_one);
+    let rust_cap_exact = exceeds(cap);
+    let rust_cap_plus_one = exceeds(size_cap_plus_one);
+
+    assert_eq!(js_cap_minus_one, rust_cap_minus_one, "cap-1 disagreement");
+    assert_eq!(js_cap_exact, rust_cap_exact, "cap disagreement");
+    assert_eq!(js_cap_plus_one, rust_cap_plus_one, "cap+1 disagreement");
+
+    // And pin the expected direction explicitly: cap-1 and cap are allowed
+    // (not oversized), cap+1 is rejected.
+    assert!(!js_cap_minus_one, "cap-1 must be allowed");
+    assert!(!js_cap_exact, "cap must be allowed");
+    assert!(js_cap_plus_one, "cap+1 must be rejected");
 }
