@@ -25,6 +25,7 @@ pub mod breaker;
 pub mod cloudfront;
 pub mod domain;
 pub mod gate;
+pub mod plan;
 
 use crate::config::SelfHostedConfig;
 use crate::progress::Progress;
