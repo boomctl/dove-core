@@ -8,15 +8,15 @@ pub enum Error {
     NotFound,
     #[error("this share has expired or reached its download limit")]
     Gone,
-    #[error("pin required")]
-    PinRequired,
-    #[error("locked")]
-    Locked,
+    #[error("{0}")]
+    PinRequired(String),
+    #[error("{0}")]
+    Locked(String),
     #[error("integrity check failed")]
     Integrity,
     #[error("{0}")]
     Aws(String),
-    #[error("network: {0}")]
+    #[error("{0}")]
     Network(String),
     #[error("config: {0}")]
     Config(String),

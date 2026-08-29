@@ -497,7 +497,7 @@ impl Transfer for SelfHosted {
                 return Err(gate_error(code, resp, req.pin.is_some()))
             }
             Err(e @ ureq::Error::Transport(_)) => {
-                return Err(Error::Other(format!(
+                return Err(Error::Network(format!(
                     "fetching the share failed: {}",
                     transport_err(e)
                 )))
@@ -708,17 +708,17 @@ fn gate_error(code: u16, resp: ureq::Response, had_pin: bool) -> Error {
     let json: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
     let attempts = json.get("attempts_remaining").and_then(|v| v.as_u64());
     match code {
-        401 if !had_pin => Error::Other(
+        401 if !had_pin => Error::PinRequired(
             "this share is PIN-locked — pass --pin <PIN> (the sender sent it separately)".into(),
         ),
-        401 => Error::Other(match attempts {
+        401 => Error::PinRequired(match attempts {
             Some(n) => format!(
                 "wrong PIN — {n} attempt{} left",
                 if n == 1 { "" } else { "s" }
             ),
             None => "wrong PIN".into(),
         }),
-        423 => Error::Other(
+        423 => Error::Locked(
             "this share is locked — too many wrong PINs. Ask the sender to re-share.".into(),
         ),
         410 => Error::Gone,
@@ -899,6 +899,38 @@ mod tests {
         assert_eq!(
             Error::Gone.to_string(),
             "this share has expired or reached its download limit"
+        );
+    }
+
+    /// The gate's recoverable codes must map to the typed variants a GUI can
+    /// match on, while keeping the exact message text the CLI has always
+    /// printed (`to_string()` unchanged pre- vs post-refactor).
+    #[test]
+    fn gate_error_maps_recoverable_codes_to_typed_variants() {
+        let no_pin = gate_error(
+            401,
+            ureq::Response::new(401, "Unauthorized", "").unwrap(),
+            false,
+        );
+        assert!(matches!(no_pin, Error::PinRequired(_)));
+        assert_eq!(
+            no_pin.to_string(),
+            "this share is PIN-locked — pass --pin <PIN> (the sender sent it separately)"
+        );
+
+        let wrong_pin = gate_error(
+            401,
+            ureq::Response::new(401, "Unauthorized", r#"{"attempts_remaining":2}"#).unwrap(),
+            true,
+        );
+        assert!(matches!(wrong_pin, Error::PinRequired(_)));
+        assert_eq!(wrong_pin.to_string(), "wrong PIN — 2 attempts left");
+
+        let locked = gate_error(423, ureq::Response::new(423, "Locked", "").unwrap(), true);
+        assert!(matches!(locked, Error::Locked(_)));
+        assert_eq!(
+            locked.to_string(),
+            "this share is locked — too many wrong PINs. Ask the sender to re-share."
         );
     }
 
