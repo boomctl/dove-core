@@ -1,0 +1,16 @@
+# dove-core's backup + mirror policy. main is bundled, client-side-encrypted,
+# and pushed to the vault; the github block mirrors it to the public boomctl org.
+
+# main earns the durable, client-side-encrypted S3 backup.
+backup_refs:
+  - main
+
+# Public mirror to the boomctl OSS org — every push of `main` publishes to and
+# keeps github.com/boomctl/dove-core in sync (the library dove depends on).
+github:
+  enabled: true
+  visibility: public
+  owner: boomctl
+  repo: dove-core
+  branches:
+    - main
