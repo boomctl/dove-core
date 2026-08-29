@@ -4,6 +4,13 @@ All notable changes to `dove-core` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-08-29
+
+### Documentation
+- A real README — badges, `cargo add` install, a runnable usage example, and a
+  module tour — plus the standard OSS files (CONTRIBUTING, SECURITY,
+  CODE_OF_CONDUCT, issue/PR templates, CI). No code or API changes.
+
 ## [0.1.0] - 2026-08-29
 
 The shared library extracted from the dove CLI.
