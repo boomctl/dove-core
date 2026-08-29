@@ -67,7 +67,7 @@ pub fn front_gate(
         // modify ONLY the default behavior's methods + the `/r/*` behavior,
         // preserving everything else. A wholesale `update-distribution` with
         // `distribution_config` would emit `CloudFrontDefaultCertificate:true`
-        // with no aliases and STRIP the custom domain (share.dove.sh) + ACM cert
+        // with no aliases and STRIP the custom domain (share.example.com) + ACM cert
         // that `add_alias` attached.
         let out = aws(
             profile,
@@ -516,7 +516,7 @@ mod tests {
     // ── reuse-path merge (re-provision of an existing distribution) ──────────
     //
     // A live, custom-domained distribution config as CloudFront returns it: a
-    // share.dove.sh alias + its ACM ViewerCertificate (both added by
+    // share.example.com alias + its ACM ViewerCertificate (both added by
     // `add_alias`), a GET/HEAD-only default behavior, and the `/d/*` + `/og.png`
     // cache behaviors. Placeholder account id only. These prove the surgical
     // merge applies the request feature's changes without touching the custom
@@ -528,7 +528,7 @@ mod tests {
             "CallerReference": "dove-abc.execute-api.us-east-1.amazonaws.com",
             "Comment": "dove gate",
             "Enabled": true,
-            "Aliases": {"Quantity": 1, "Items": ["share.dove.sh"]},
+            "Aliases": {"Quantity": 1, "Items": ["share.example.com"]},
             "Origins": {"Quantity": 1, "Items": [{
                 "Id": "gate",
                 "DomainName": "abc.execute-api.us-east-1.amazonaws.com"
@@ -574,7 +574,7 @@ mod tests {
 
         assert_eq!(
             cfg["Aliases"]["Items"].as_array().unwrap(),
-            &vec![serde_json::json!("share.dove.sh")]
+            &vec![serde_json::json!("share.example.com")]
         );
         assert_eq!(
             cfg["ViewerCertificate"]["ACMCertificateArn"],

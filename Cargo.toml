@@ -14,7 +14,7 @@ categories = ["cryptography"]
 name = "dove_core"
 
 [dependencies]
-# Added as the extraction lands, per dove-app/docs/dove-core-design.md.
+# Dependencies for the extracted library — see docs/DESIGN.md.
 aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"

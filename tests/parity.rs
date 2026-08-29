@@ -84,13 +84,13 @@ fn fragment_encoding_is_locked() {
 /// link is the one every front end can and must reproduce exactly.)
 #[test]
 fn share_link_format_is_locked() {
-    let gate = "https://share.dove.sh";
+    let gate = "https://share.example.com";
     let id = "1111111111111111aabbccddeeff001";
     let fragment = crypto::key_to_fragment(&fixed_key());
     let link = format!("{gate}/d/{id}#{fragment}");
     assert_eq!(
         link,
-        "https://share.dove.sh/d/1111111111111111aabbccddeeff001#AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        "https://share.example.com/d/1111111111111111aabbccddeeff001#AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
     );
 }
 

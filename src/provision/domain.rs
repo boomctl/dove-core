@@ -186,13 +186,13 @@ mod tests {
 
     #[test]
     fn parses_acm_validation_and_status() {
-        let json = br#"{"Certificate":{"Status":"PENDING_VALIDATION","DomainValidationOptions":[{"ResourceRecord":{"Name":"_x.share.dove.sh.","Type":"CNAME","Value":"_y.acm-validations.aws."}}]}}"#;
+        let json = br#"{"Certificate":{"Status":"PENDING_VALIDATION","DomainValidationOptions":[{"ResourceRecord":{"Name":"_x.share.example.com.","Type":"CNAME","Value":"_y.acm-validations.aws."}}]}}"#;
         assert_eq!(
             parse_cert_status(json).as_deref(),
             Some("PENDING_VALIDATION")
         );
         let (n, val) = parse_validation_record(json).unwrap();
-        assert_eq!(n, "_x.share.dove.sh.");
+        assert_eq!(n, "_x.share.example.com.");
         assert_eq!(val, "_y.acm-validations.aws.");
     }
 }
