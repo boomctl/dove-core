@@ -10,7 +10,7 @@ Fronted by a Lambda Function URL. Share (download) routes:
 
 File-request (upload) routes — a request row carries kind="request":
 
-  GET  /r/<id>        → serve the upload page (static; Task 6 wires the real page)
+  GET  /r/<id>        → serve the upload page (no side effect; unfurler-safe)
   GET  /rmeta/<id>    → the request's status as JSON (waiting/received/failed)
   GET  /up/<id>       → PIN-gated, rate-limited handout of a presigned S3 POST
                         policy (content-length-range capped); no budget spent
@@ -74,6 +74,7 @@ def _load_gate_secret():
 
 GATE_SECRET = _load_gate_secret()
 PAGE = (Path(__file__).parent / "share.html").read_text()
+REQUEST_PAGE = (Path(__file__).parent / "request.html").read_text()
 # The link-preview image messaging apps show when a share link is pasted. Generic
 # and branded — it can't reveal the filename (that's E2E), which is the point.
 OG_PNG = (Path(__file__).parent / "og.png").read_bytes()
@@ -139,11 +140,10 @@ def handler(event, _context):
 
     if route == "r":
         # The upload page for a file-request. Static and NOT MAC-gated (like /d);
-        # its /rmeta call is where the request is actually resolved. Task 5 builds
-        # the real request.html and Task 6 compiles it in + wires CloudFront /r/*;
-        # until then this is a placeholder (never a cold-start read of a file that
-        # does not exist yet, which would crash the whole Lambda).
-        return _resp(200, "dove file request", "text/html; charset=utf-8")
+        # its /rmeta call is where the request is actually resolved. Same origin
+        # injection as /d so its og:image / og:url are absolute.
+        page = REQUEST_PAGE.replace("__OGBASE__", _origin(event))
+        return _resp(200, page, "text/html; charset=utf-8")
 
     if route == "meta":
         return _meta(share_id)

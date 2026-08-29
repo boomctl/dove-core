@@ -605,8 +605,11 @@ pub fn caller_identity(profile: Option<&str>) -> Result<(String, String)> {
 const LAMBDA_TRUST: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#;
 
 /// Bucket CORS: let any origin GET (the browser decryptor fetching ciphertext
-/// from the presigned URL). Reads are still gated by the presign + the gate.
-const BUCKET_CORS: &str = r#"{"CORSRules":[{"AllowedOrigins":["*"],"AllowedMethods":["GET"],"AllowedHeaders":["*"],"MaxAgeSeconds":3000}]}"#;
+/// from the presigned URL) and POST (the browser uploader submitting a
+/// presigned POST policy for a file request). Both are still gated by the
+/// presign + the gate — this only lifts the cross-origin block the browser
+/// itself would otherwise enforce.
+const BUCKET_CORS: &str = r#"{"CORSRules":[{"AllowedOrigins":["*"],"AllowedMethods":["GET","POST"],"AllowedHeaders":["*"],"MaxAgeSeconds":3000}]}"#;
 
 /// The gate role's inline policy: log, decrement the one table, presign from the
 /// one bucket. Nothing else.
@@ -794,6 +797,13 @@ mod tests {
         ] {
             assert!(PUBLIC_ACCESS_BLOCK.contains(k), "missing {k}");
         }
+    }
+
+    #[test]
+    fn bucket_cors_allows_get_and_post() {
+        assert!(BUCKET_CORS.contains("\"GET\""));
+        assert!(BUCKET_CORS.contains("\"POST\""));
+        assert!(BUCKET_CORS.contains("\"AllowedOrigins\":[\"*\"]"));
     }
 
     #[test]

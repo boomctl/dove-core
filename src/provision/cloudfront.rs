@@ -18,14 +18,17 @@ const CACHING_OPTIMIZED: &str = "658327ea-f89d-4fab-a63d-7e88639e58f6";
 // sends the origin's own host — required for an API Gateway origin to route.
 const ALL_VIEWER_EXCEPT_HOST: &str = "b689b0a8-53d0-40ab-baf2-68738e2966ac";
 
-/// A CloudFront Function that collapses every `/d/*` to one path, so all share
-/// pages share a single cache entry — the decryptor page is byte-identical for
-/// every share (the id is read client-side), and a flood of `/d/<random>` becomes
-/// cache hits instead of Lambda invocations. Rewrites the *origin* path only; the
-/// browser URL is unchanged, so the page still reads the real id.
+/// A CloudFront Function that collapses every `/d/*` (and `/r/*`) to one path
+/// each, so all share pages — and all request-upload pages — share a single
+/// cache entry apiece: the decryptor page is byte-identical for every share, and
+/// the upload page is byte-identical for every request (both ids are read
+/// client-side), so a flood of `/d/<random>` or `/r/<random>` becomes cache hits
+/// instead of Lambda invocations. Rewrites the *origin* path only; the browser
+/// URL is unchanged, so the page still reads the real id.
 const PAGE_REWRITE_JS: &str = r#"function handler(event) {
     var req = event.request;
     if (req.uri.startsWith('/d/')) { req.uri = '/d/p'; }
+    if (req.uri.startsWith('/r/')) { req.uri = '/r/p'; }
     return req;
 }
 "#;
@@ -287,10 +290,11 @@ fn cache_behavior(path: &str, cache_policy: &str, fn_arn: Option<&str>) -> serde
 }
 
 /// The distribution config JSON. The **default** behavior is the dynamic gate (no
-/// caching, API Gateway origin). Two cached behaviors sit in front: `/d/*` (the
-/// share-agnostic page, collapsed to one cache entry by the rewrite function) and
-/// `/og.png` — both served from the edge, never invoking the Lambda. Default cert;
-/// a custom domain is added later by `domain add`.
+/// caching, API Gateway origin). Three cached behaviors sit in front: `/d/*` (the
+/// share-agnostic page) and `/r/*` (the request-agnostic upload page) — each
+/// collapsed to one cache entry by the rewrite function — and `/og.png`; all three
+/// are served from the edge, never invoking the Lambda. Default cert; a custom
+/// domain is added later by `domain add`.
 pub fn distribution_config(caller_ref: &str, origin_host: &str, page_fn_arn: &str) -> String {
     serde_json::json!({
         "CallerReference": caller_ref,
@@ -317,8 +321,9 @@ pub fn distribution_config(caller_ref: &str, origin_host: &str, page_fn_arn: &st
             "OriginRequestPolicyId": ALL_VIEWER_EXCEPT_HOST,
             "Compress": true
         },
-        "CacheBehaviors": {"Quantity": 2, "Items": [
+        "CacheBehaviors": {"Quantity": 3, "Items": [
             cache_behavior("/d/*", CACHING_OPTIMIZED, Some(page_fn_arn)),
+            cache_behavior("/r/*", CACHING_OPTIMIZED, Some(page_fn_arn)),
             cache_behavior("/og.png", CACHING_OPTIMIZED, None)
         ]},
         "ViewerCertificate": {"CloudFrontDefaultCertificate": true}
@@ -349,8 +354,25 @@ mod tests {
         );
         assert!(c.contains("\"DomainName\":\"abc.execute-api.us-east-1.amazonaws.com\""));
         assert!(c.contains(CACHE_DISABLED)); // default (dynamic) behavior
-        assert!(c.contains(CACHING_OPTIMIZED)); // the cached /d/* and /og.png behaviors
-        assert!(c.contains("/d/*") && c.contains("/og.png"));
+        assert!(c.contains(CACHING_OPTIMIZED)); // the cached /d/*, /r/*, and /og.png behaviors
+        assert!(c.contains("/d/*") && c.contains("/r/*") && c.contains("/og.png"));
+        assert!(c.contains("\"Quantity\":3")); // CacheBehaviors.Quantity bumped for /r/*
+
+        // The /r/* behavior carries the same page-rewrite function as /d/*.
+        // Parsed (not substring-searched): serde_json's default object
+        // serialization sorts keys, so a plain search from "PathPattern" onward
+        // can miss fields that sort before it, like "FunctionAssociations".
+        let parsed: serde_json::Value = serde_json::from_str(&c).unwrap();
+        let behaviors = parsed["CacheBehaviors"]["Items"].as_array().unwrap();
+        let r_behavior = behaviors
+            .iter()
+            .find(|b| b["PathPattern"] == "/r/*")
+            .expect("/r/* behavior present");
+        assert_eq!(
+            r_behavior["FunctionAssociations"]["Items"][0]["FunctionARN"],
+            "arn:aws:cloudfront::1:function/dove-page-rewrite"
+        );
+        assert_eq!(r_behavior["CachePolicyId"], CACHING_OPTIMIZED);
         assert!(c.contains(ALL_VIEWER_EXCEPT_HOST));
         assert!(!c.contains("OriginAccessControlId")); // no OAC — plain origin
     }

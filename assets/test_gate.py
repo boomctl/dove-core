@@ -234,6 +234,20 @@ class GateTest(unittest.TestCase):
         return json.loads(resp["body"])
 
 
+# --- /r (request upload page) -----------------------------------------------
+
+class RequestPageTest(GateTest):
+    def test_serves_request_page_with_origin_injected(self):
+        resp = self.call("r", "anything")
+        self.assertEqual(resp["statusCode"], 200)
+        self.assertIn("text/html", resp["headers"]["content-type"])
+        # A distinctive marker from request.html (not share.html).
+        self.assertIn("A file was requested from you", resp["body"])
+        # __OGBASE__ was replaced with this gate's own origin.
+        self.assertNotIn("__OGBASE__", resp["body"])
+        self.assertIn("https://gate.example/og.png", resp["body"])
+
+
 # --- MAC gating ------------------------------------------------------------
 
 class MacGateTest(GateTest):
