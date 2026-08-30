@@ -49,26 +49,18 @@ pub fn front_gate(
     progress: &dyn Progress,
 ) -> Result<Front> {
     if let Some(dist_id) = existing_distribution {
-        progress.step("cloudfront (reuse)");
-        // A re-provision must apply the request feature's CloudFront changes to
-        // an ALREADY-LIVE distribution (default behavior allows POST for the
-        // upload finalize; the `/r/*` behavior). These live only in
-        // `distribution_config` (the CREATE path), so without this a re-provision
-        // never delivers them to an existing distribution.
-        //
-        // Ensure the page-rewrite function exists (create-or-skip; deterministic
-        // ARN). We deliberately do NOT update its code here: the shared `/d/`
-        // rewrite fn is left untouched, so an existing distribution's `/r/*` may
-        // not yet collapse to a single cache entry — that `/r/` collapse is a
-        // deferred optimization, not a correctness requirement.
-        let page_fn_arn = ensure_page_function(profile, account)?;
-
         // Surgical merge, mirroring `add_alias`: fetch the CURRENT config and
         // modify ONLY the default behavior's methods + the `/r/*` behavior,
         // preserving everything else. A wholesale `update-distribution` with
         // `distribution_config` would emit `CloudFrontDefaultCertificate:true`
         // with no aliases and STRIP the custom domain (share.example.com) + ACM cert
         // that `add_alias` attached.
+        //
+        // Probed before announcing the "reuse" step: a saved distribution id
+        // that no longer resolves to a live distribution (NoSuchDistribution)
+        // falls through to the create path below, which announces its own
+        // step()/done() pair — announcing "cloudfront (reuse)" up front would
+        // leave it dangling (never `done`) on that fallback.
         let out = aws(
             profile,
             &[
@@ -81,6 +73,20 @@ pub fn front_gate(
             ],
         )?;
         if out.status.success() {
+            progress.step("cloudfront (reuse)");
+            // A re-provision must apply the request feature's CloudFront changes to
+            // an ALREADY-LIVE distribution (default behavior allows POST for the
+            // upload finalize; the `/r/*` behavior). These live only in
+            // `distribution_config` (the CREATE path), so without this a re-provision
+            // never delivers them to an existing distribution.
+            //
+            // Ensure the page-rewrite function exists (create-or-skip; deterministic
+            // ARN). We deliberately do NOT update its code here: the shared `/d/`
+            // rewrite fn is left untouched, so an existing distribution's `/r/*` may
+            // not yet collapse to a single cache entry — that `/r/` collapse is a
+            // deferred optimization, not a correctness requirement.
+            let page_fn_arn = ensure_page_function(profile, account)?;
+
             let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
             let etag = v["ETag"]
                 .as_str()
