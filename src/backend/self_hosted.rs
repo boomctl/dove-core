@@ -790,9 +790,19 @@ impl Transfer for SelfHosted {
                 match body {
                     InputBody::Path(p) => (p, None, None),
                     InputBody::Reader { mut reader, .. } => {
+                        progress.step("staging");
                         let (guard, file) = TempFile::create(temp_plain_path())?;
-                        std::io::copy(&mut reader, &mut BufWriter::new(file))
+                        // Bind the BufWriter and flush explicitly: a plain
+                        // `io::copy(_, &mut BufWriter::new(file))` drops the
+                        // writer at end-of-expression and swallows a
+                        // final-tail flush error (device full on the last
+                        // <8 KiB), silently uploading a truncated file.
+                        let mut writer = BufWriter::new(file);
+                        std::io::copy(&mut reader, &mut writer)
                             .map_err(|e| Error::Other(format!("staging the input: {e}")))?;
+                        std::io::Write::flush(&mut writer)
+                            .map_err(|e| Error::Other(format!("staging the input: {e}")))?;
+                        progress.done("staging");
                         let path = guard.path().to_path_buf();
                         (path, Some(guard), None)
                     }
@@ -2037,6 +2047,7 @@ mod tests {
     /// proven for both shapes this task stages (ciphertext via
     /// `crypto::encrypt`, plaintext via `io::copy`) since both go through the
     /// same guard.
+    #[cfg(unix)]
     #[test]
     fn temp_file_is_created_mode_0600() {
         use std::os::unix::fs::PermissionsExt;
@@ -2160,6 +2171,7 @@ mod tests {
     /// The new no-encrypt Reader-staging cell (CORE-005 pt2's only new temp
     /// file) preserves bytes exactly and is mode 0600, same as the
     /// ciphertext staging above.
+    #[cfg(unix)]
     #[test]
     fn plaintext_staging_preserves_reader_bytes_and_is_mode_0600() {
         use std::os::unix::fs::PermissionsExt;

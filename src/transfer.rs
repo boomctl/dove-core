@@ -29,6 +29,13 @@ pub enum InputBody {
     /// change; the pipeline itself stays sync/single-threaded.
     Reader {
         reader: Box<dyn Read + Send>,
+        /// Currently informational / reserved: the upload total is always
+        /// re-derived from the staged temp file's real on-disk size (so
+        /// progress stays honest for an unknown-length stream), and the
+        /// encrypt/stage read phase reports a step, not a byte percentage.
+        /// Kept in the public API for a future stage-progress consumer and so
+        /// a producer that knows its size can record it without a breaking
+        /// change.
         len: Option<u64>,
     },
 }
