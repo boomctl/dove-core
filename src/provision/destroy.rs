@@ -1690,4 +1690,214 @@ mod tests {
         let err = check_no_drift(&confirmed, &fresh).unwrap_err();
         assert!(err.to_string().contains("account"));
     }
+
+    // ── destroy scoping (CORE-004 pt5) ──────────────────────────────────────
+    //
+    // `plan_destroy` itself can't run without the `aws` CLI (same limitation
+    // `resolve.rs` documents for `plan_provision`), so these tests exercise
+    // the same two guarantees at the layer that *is* testable without live
+    // AWS:
+    // 1. the pure dispositions above — reused here, not re-implemented —
+    //    always hand back a delete `id` that is the exact resource name
+    //    passed in, never a generic/wildcard one, and two different
+    //    deployments' names never collide; and
+    // 2. `READ_ONLY_CALLS`, the read surface `plan_destroy` is restricted to,
+    //    contains no "list every X in the account, then find mine" call for
+    //    any resource that supports a scoped lookup — the one resource that
+    //    doesn't (API Gateway v2 has no get-API-by-name) is the sole
+    //    documented exception, and its name-filter is itself exact-match
+    //    tested below.
+
+    #[test]
+    fn bucket_delete_id_is_the_exact_bucket_uri_not_a_wildcard() {
+        let (action, _) = derive_bucket_disposition("dove-shares-111111111111", true, false, false);
+        let a = action.expect("empty bucket is deleted by default");
+        assert_eq!(a.id, "s3://dove-shares-111111111111");
+        assert_ne!(a.id, "s3://*");
+    }
+
+    #[test]
+    fn table_delete_id_is_the_exact_table_not_a_wildcard() {
+        let (action, _) = derive_table_disposition("dove-shares-111111111111", true, false);
+        let a = action.expect("safe to delete once nothing is outstanding");
+        assert_eq!(a.id, "dynamodb://table/dove-shares-111111111111");
+        assert!(!a.id.ends_with("table/*"));
+    }
+
+    #[test]
+    fn secret_delete_id_is_the_exact_parameter_not_a_wildcard() {
+        let (action, _) =
+            derive_secret_disposition("/dove/dove-shares-111111111111/gate-secret", true, false);
+        let a = action.expect("safe to delete once nothing is outstanding");
+        assert_eq!(
+            a.id,
+            "ssm://parameter/dove/dove-shares-111111111111/gate-secret"
+        );
+    }
+
+    #[test]
+    fn distribution_delete_id_is_the_exact_distribution_id() {
+        let (action, _, _) = derive_distribution_disposition(Some("E123ABC"), true, true, None);
+        let a = action.expect("opted-in distribution is deleted");
+        assert_eq!(a.id, "cloudfront://distribution/E123ABC");
+    }
+
+    #[test]
+    fn generic_delete_helpers_pass_the_id_through_unchanged() {
+        // `delete_action`/`delete_if_present` are the building blocks every
+        // per-resource disposition above is built from — locking down that
+        // the `id` they hand back is *exactly* whatever the caller passed
+        // in (no default substitution, no widening) is what makes each of
+        // the per-resource tests above (and `plan_destroy`'s own inline
+        // `format!("...://.../{name}")` call sites, which construct the id
+        // the same way before calling these) trustworthy as a scoping proof.
+        let a = delete_action(
+            "iam",
+            "iam://user/dove-shares-111111111111".to_string(),
+            "the scoped user",
+        );
+        assert_eq!(a.id, "iam://user/dove-shares-111111111111");
+
+        assert!(delete_if_present("iam", "iam://user/x".to_string(), false, "x").is_none());
+        let present = delete_if_present(
+            "lambda",
+            "lambda://function/dove-gate-111111111111".to_string(),
+            true,
+            "the gate Lambda",
+        )
+        .unwrap();
+        assert_eq!(present.id, "lambda://function/dove-gate-111111111111");
+    }
+
+    #[test]
+    fn delete_ids_differ_across_deployments_proving_scoping_is_data_driven() {
+        // Two distinct deployments — different accounts, so (via
+        // `derive_bucket` and the `dove-gate-{account}` /
+        // `dove-breaker-{account}` / `dove-gate-flood-{account}` naming
+        // `plan_destroy` uses for every non-bucket resource) every derived
+        // name differs too. None of a deployment's delete ids may equal the
+        // other deployment's.
+        let bucket_a = super::super::derive_bucket("111111111111", None);
+        let bucket_b = super::super::derive_bucket("222222222222", None);
+        assert_ne!(bucket_a, bucket_b);
+
+        let bucket_action_a = derive_bucket_disposition(&bucket_a, true, false, false)
+            .0
+            .expect("empty bucket is deleted by default");
+        let bucket_action_b = derive_bucket_disposition(&bucket_b, true, false, false)
+            .0
+            .expect("empty bucket is deleted by default");
+        assert_ne!(bucket_action_a.id, bucket_action_b.id);
+
+        let table_action_a = derive_table_disposition(&bucket_a, true, false)
+            .0
+            .expect("safe to delete once nothing is outstanding");
+        let table_action_b = derive_table_disposition(&bucket_b, true, false)
+            .0
+            .expect("safe to delete once nothing is outstanding");
+        assert_ne!(table_action_a.id, table_action_b.id);
+
+        let secret_a = format!("/dove/{bucket_a}/gate-secret");
+        let secret_b = format!("/dove/{bucket_b}/gate-secret");
+        let secret_action_a = derive_secret_disposition(&secret_a, true, false)
+            .0
+            .expect("safe to delete once nothing is outstanding");
+        let secret_action_b = derive_secret_disposition(&secret_b, true, false)
+            .0
+            .expect("safe to delete once nothing is outstanding");
+        assert_ne!(secret_action_a.id, secret_action_b.id);
+
+        let gate_a = delete_if_present(
+            "lambda",
+            "lambda://function/dove-gate-111111111111".to_string(),
+            true,
+            "gate",
+        )
+        .unwrap();
+        let gate_b = delete_if_present(
+            "lambda",
+            "lambda://function/dove-gate-222222222222".to_string(),
+            true,
+            "gate",
+        )
+        .unwrap();
+        assert_ne!(gate_a.id, gate_b.id);
+
+        // And every id produced for deployment A is unique alongside every
+        // id produced for deployment B in a single combined plan — the
+        // fingerprint's uniqueness assumption (`assert_unique_delete_ids`)
+        // holds even when two deployments' resources are considered
+        // together (e.g. a caller mistakenly re-using one `DestroyPlan`'s
+        // action list against another account's teardown).
+        let all: Vec<ResourceAction> = vec![
+            bucket_action_a,
+            bucket_action_b,
+            table_action_a,
+            table_action_b,
+            secret_action_a,
+            secret_action_b,
+            gate_a,
+            gate_b,
+        ];
+        assert!(assert_unique_delete_ids(&all).is_ok());
+    }
+
+    // ── no enumerate-all-then-delete pattern ────────────────────────────────
+
+    #[test]
+    fn read_layer_has_no_cross_deployment_enumeration_besides_the_documented_apigw_exception() {
+        // Every read here must resolve ONE already-named resource
+        // (get-*/describe-*/head-*) or list/scan WITHIN a resource this plan
+        // already knows the name of (objects inside the one bucket, items
+        // inside the one table) — never a call that returns every instance
+        // of a resource type in the account, which would force a
+        // list-everything-then-filter (and, at delete time, an
+        // enumerate-then-delete) pattern for a resource that actually
+        // supports a scoped, name-based lookup.
+        //
+        // `apigatewayv2 get-apis` is deliberately NOT in this forbidden
+        // list: API Gateway v2 has no "get API by name" call, so `get-apis`
+        // (returning every HTTP API in the account) is the only way to find
+        // this deployment's API id, and it's read-only — see
+        // `apigw_resolution_only_matches_this_deployments_exact_name` below
+        // for the proof that the id it hands back (the one a delete then
+        // targets) is filtered to an *exact* name match, never "the first
+        // one" or a partial/prefix match.
+        const FORBIDDEN: &[(&str, &str)] = &[
+            ("s3api", "list-buckets"),
+            ("iam", "list-users"),
+            ("iam", "list-roles"),
+            ("lambda", "list-functions"),
+            ("dynamodb", "list-tables"),
+            ("sns", "list-topics"),
+            ("cloudfront", "list-distributions"),
+            ("cloudwatch", "list-metrics"),
+        ];
+        for pair in FORBIDDEN {
+            assert!(
+                !READ_ONLY_CALLS.contains(pair),
+                "{pair:?} would require listing every resource of that type in the account and \
+                 filtering — exactly the enumerate-then-delete pattern teardown must never use"
+            );
+        }
+    }
+
+    #[test]
+    fn apigw_resolution_only_matches_this_deployments_exact_name() {
+        // The one legitimate list-then-filter read (see the test above)
+        // must filter on an EXACT name match — a substring/prefix match
+        // here would let a delete accidentally target a different
+        // deployment's API whose name happens to share a prefix.
+        let json = br#"{"Items":[
+            {"ApiId":"other-deployment-api", "Name":"dove-gate-1234567890"},
+            {"ApiId":"this-deployment-api", "Name":"dove-gate-123456789"}
+        ]}"#;
+        assert_eq!(
+            apigw::api_id_by_name(json, "dove-gate-123456789").as_deref(),
+            Some("this-deployment-api")
+        );
+        // And a name that isn't present at all — not "close enough" to
+        // another deployment's — resolves to nothing to delete.
+        assert_eq!(apigw::api_id_by_name(json, "dove-gate-999999999"), None);
+    }
 }

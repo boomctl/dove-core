@@ -695,6 +695,51 @@ fn aws_ok(profile: Option<&str>, args: &[&str], tolerate: &[&str]) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    // ── policy-scoping test helpers (CORE-004 pt5) ────────────────────────
+    //
+    // These parse a policy JSON string into its `Statement` array so scoping
+    // tests can assert the *exact* `Action`/`Resource` shape (not just "the
+    // string appears somewhere") — an accidental future widening (an extra
+    // action, a resource that grew a wildcard) fails these tests even if it
+    // wouldn't have broken a substring check. Duplicated in `breaker.rs`'s
+    // test module rather than shared: same deliberate, documented
+    // duplication choice `destroy.rs`'s module docs describe for its own
+    // read-layer helpers.
+
+    /// Parse a policy JSON string's `Statement` array.
+    fn statements(policy_json: &str) -> Vec<Value> {
+        let v: Value = serde_json::from_str(policy_json).expect("valid policy JSON");
+        v["Statement"]
+            .as_array()
+            .expect("Statement is an array")
+            .clone()
+    }
+
+    /// `Action` is either a single string or an array of strings across
+    /// these policies — normalized to a sorted `Vec<String>` so an
+    /// exact-match assertion doesn't care which shape a given statement uses.
+    fn actions(stmt: &Value) -> Vec<String> {
+        let mut v: Vec<String> = match &stmt["Action"] {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a
+                .iter()
+                .map(|x| x.as_str().expect("Action entries are strings").to_string())
+                .collect(),
+            other => panic!("unexpected Action shape: {other:?}"),
+        };
+        v.sort();
+        v
+    }
+
+    /// `Resource` is always a single string (never an array) in these
+    /// policies.
+    fn resource(stmt: &Value) -> &str {
+        stmt["Resource"]
+            .as_str()
+            .expect("Resource is a single string in these policies")
+    }
 
     #[test]
     fn lifecycle_expires_after_the_given_days() {
@@ -715,6 +760,48 @@ mod tests {
         assert!(p.contains("arn:aws:s3:::dove-shares-123\""));
         // No account-wide grant.
         assert!(!p.contains("\"Resource\":\"*\""));
+
+        // Exact structure: exactly 2 statements, exact action lists, exact
+        // ARNs — so an accidental future addition (an extra action, a
+        // resource that grew a wildcard) fails this test even though the
+        // substring checks above wouldn't have caught it.
+        let stmts = statements(&p);
+        assert_eq!(stmts.len(), 2, "expected exactly 2 statements: {stmts:?}");
+
+        assert_eq!(
+            actions(&stmts[0]),
+            vec!["s3:DeleteObject", "s3:GetObject", "s3:PutObject"]
+        );
+        assert_eq!(resource(&stmts[0]), "arn:aws:s3:::dove-shares-123/*");
+
+        assert_eq!(actions(&stmts[1]), vec!["s3:ListBucket"]);
+        assert_eq!(resource(&stmts[1]), "arn:aws:s3:::dove-shares-123");
+
+        // Every Resource is scoped to this exact bucket — never a bare "*"
+        // and never a wildcard ARN that would also match a different bucket
+        // (e.g. "arn:aws:s3:::*").
+        for s in &stmts {
+            let r = resource(s);
+            assert_ne!(r, "*");
+            assert_ne!(r, "arn:aws:s3:::*");
+            assert!(r.starts_with("arn:aws:s3:::dove-shares-123"));
+        }
+    }
+
+    #[test]
+    fn share_policy_scoping_is_data_driven_not_hardcoded() {
+        // Control: a different bucket must produce different ARNs — proves
+        // the scoping comes from the `bucket` argument, not a hardcoded name.
+        let a = share_policy("bucket-a");
+        let b = share_policy("bucket-b");
+        assert_ne!(a, b);
+
+        let stmts_a = statements(&a);
+        let stmts_b = statements(&b);
+        assert_eq!(resource(&stmts_a[0]), "arn:aws:s3:::bucket-a/*");
+        assert_eq!(resource(&stmts_b[0]), "arn:aws:s3:::bucket-b/*");
+        assert_ne!(resource(&stmts_a[0]), resource(&stmts_b[0]));
+        assert_ne!(resource(&stmts_a[1]), resource(&stmts_b[1]));
     }
 
     #[test]
@@ -732,6 +819,59 @@ mod tests {
         // account-wide grant.
         assert!(!p.contains("dynamodb:*"));
         assert!(!p.contains("\"Resource\":\"*\""));
+
+        // Exact structure: 3 statements — the 2 from share_policy, plus the
+        // DynamoDB grant scoped to the one table's exact ARN.
+        let stmts = statements(&p);
+        assert_eq!(stmts.len(), 3, "expected exactly 3 statements: {stmts:?}");
+        assert_eq!(
+            actions(&stmts[0]),
+            vec!["s3:DeleteObject", "s3:GetObject", "s3:PutObject"]
+        );
+        assert_eq!(resource(&stmts[0]), "arn:aws:s3:::dove-shares-123/*");
+        assert_eq!(actions(&stmts[1]), vec!["s3:ListBucket"]);
+        assert_eq!(resource(&stmts[1]), "arn:aws:s3:::dove-shares-123");
+        assert_eq!(
+            actions(&stmts[2]),
+            vec!["dynamodb:PutItem", "dynamodb:UpdateItem"]
+        );
+        assert_eq!(
+            resource(&stmts[2]),
+            "arn:aws:dynamodb:us-east-1:123:table/dove-shares-123"
+        );
+
+        // No statement anywhere carries a bare "*" or a same-service wildcard
+        // that would match a different bucket/table (e.g. "table/*").
+        for s in &stmts {
+            let r = resource(s);
+            assert_ne!(r, "*");
+            assert!(!r.ends_with("table/*"));
+            assert_ne!(r, "arn:aws:s3:::*");
+        }
+    }
+
+    #[test]
+    fn share_policy_full_scoping_is_data_driven_not_hardcoded() {
+        // Control: a different bucket/region/account/table each produce
+        // different ARNs — proves the scoping is derived from the
+        // arguments, not hardcoded.
+        let a = share_policy_full("bucket-a", "us-east-1", "111111111111", "table-a");
+        let b = share_policy_full("bucket-b", "us-west-2", "222222222222", "table-b");
+        assert_ne!(a, b);
+
+        let stmts_a = statements(&a);
+        let stmts_b = statements(&b);
+        assert_eq!(resource(&stmts_a[0]), "arn:aws:s3:::bucket-a/*");
+        assert_eq!(resource(&stmts_b[0]), "arn:aws:s3:::bucket-b/*");
+        assert_eq!(
+            resource(&stmts_a[2]),
+            "arn:aws:dynamodb:us-east-1:111111111111:table/table-a"
+        );
+        assert_eq!(
+            resource(&stmts_b[2]),
+            "arn:aws:dynamodb:us-west-2:222222222222:table/table-b"
+        );
+        assert_ne!(resource(&stmts_a[2]), resource(&stmts_b[2]));
     }
 
     #[test]
@@ -747,6 +887,137 @@ mod tests {
         assert!(p.contains("ssm:GetParameter")); // reads the gate secret from SSM
         assert!(p.contains("parameter/dove/dove-shares-123/gate-secret"));
         assert!(p.contains("kms:Decrypt"));
+
+        // Exact structure: 5 statements — logs, dynamodb, s3, ssm, kms — each
+        // with an exact action list and (except kms, see the dedicated test
+        // below) an exact, this-deployment-only ARN.
+        let stmts = statements(&p);
+        assert_eq!(stmts.len(), 5, "expected exactly 5 statements: {stmts:?}");
+
+        assert_eq!(
+            actions(&stmts[0]),
+            vec![
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+            ]
+        );
+        assert_eq!(resource(&stmts[0]), "arn:aws:logs:*:123:*");
+
+        assert_eq!(
+            actions(&stmts[1]),
+            vec!["dynamodb:GetItem", "dynamodb:UpdateItem"]
+        );
+        assert_eq!(
+            resource(&stmts[1]),
+            "arn:aws:dynamodb:us-east-1:123:table/dove-shares-123"
+        );
+
+        assert_eq!(actions(&stmts[2]), vec!["s3:GetObject", "s3:PutObject"]);
+        assert_eq!(resource(&stmts[2]), "arn:aws:s3:::dove-shares-123/*");
+
+        assert_eq!(actions(&stmts[3]), vec!["ssm:GetParameter"]);
+        assert_eq!(
+            resource(&stmts[3]),
+            "arn:aws:ssm:us-east-1:123:parameter/dove/dove-shares-123/gate-secret"
+        );
+
+        assert_eq!(actions(&stmts[4]), vec!["kms:Decrypt"]);
+        assert_eq!(resource(&stmts[4]), "*");
+
+        // No admin/iam-mutating action anywhere, and no dynamodb/s3 wildcard
+        // action (e.g. "dynamodb:*", "s3:*") that would widen past
+        // GetItem/UpdateItem/GetObject/PutObject.
+        let all_actions: Vec<String> = stmts.iter().flat_map(actions).collect();
+        for forbidden in ["dynamodb:*", "s3:*", "iam:*", "lambda:*"] {
+            assert!(
+                !all_actions.iter().any(|a| a == forbidden),
+                "must not grant {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_role_policy_only_kms_decrypt_carries_the_wildcard_resource() {
+        // `kms:Decrypt` is the one statement here that legitimately needs
+        // `Resource: "*"`: the gate secret is stored as an SSM `SecureString`
+        // encrypted under the account's default `aws/ssm` AWS-managed KMS
+        // key, whose key ARN isn't known at policy-authoring time without an
+        // extra lookup (and AWS-managed keys can't be referenced by a
+        // deterministic per-deployment ARN the way a customer-managed key
+        // could). Every *other* statement — including the two data-plane
+        // grants (dynamodb, s3) — must stay scoped to this exact deployment's
+        // ARN. Asserting this exact shape means a future accidental widening
+        // (e.g. a data action gaining "Resource":"*") fails this test.
+        let p = gate_role_policy("123", "us-east-1", "dove-shares-123", "dove-shares-123");
+        let stmts = statements(&p);
+
+        let wildcard_resource_stmts: Vec<&Value> =
+            stmts.iter().filter(|s| resource(s) == "*").collect();
+        assert_eq!(
+            wildcard_resource_stmts.len(),
+            1,
+            "expected exactly one Resource:\"*\" statement, found {wildcard_resource_stmts:?}"
+        );
+        assert_eq!(actions(wildcard_resource_stmts[0]), vec!["kms:Decrypt"]);
+
+        // Every data-plane action (dynamodb/s3) must be on a non-wildcard
+        // statement.
+        for s in &stmts {
+            let acts = actions(s);
+            let touches_data_plane = acts
+                .iter()
+                .any(|a| a.starts_with("dynamodb:") || a.starts_with("s3:"));
+            if touches_data_plane {
+                assert_ne!(
+                    resource(s),
+                    "*",
+                    "a data-plane action must never carry a wildcard resource: {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gate_role_policy_scoping_is_data_driven_not_hardcoded() {
+        // Control: a different account/region/table/bucket each produce
+        // different ARNs across every scoped statement.
+        let a = gate_role_policy("111111111111", "us-east-1", "table-a", "bucket-a");
+        let b = gate_role_policy("222222222222", "us-west-2", "table-b", "bucket-b");
+        assert_ne!(a, b);
+
+        let stmts_a = statements(&a);
+        let stmts_b = statements(&b);
+
+        assert_eq!(resource(&stmts_a[0]), "arn:aws:logs:*:111111111111:*");
+        assert_eq!(resource(&stmts_b[0]), "arn:aws:logs:*:222222222222:*");
+
+        assert_eq!(
+            resource(&stmts_a[1]),
+            "arn:aws:dynamodb:us-east-1:111111111111:table/table-a"
+        );
+        assert_eq!(
+            resource(&stmts_b[1]),
+            "arn:aws:dynamodb:us-west-2:222222222222:table/table-b"
+        );
+
+        assert_eq!(resource(&stmts_a[2]), "arn:aws:s3:::bucket-a/*");
+        assert_eq!(resource(&stmts_b[2]), "arn:aws:s3:::bucket-b/*");
+
+        assert_eq!(
+            resource(&stmts_a[3]),
+            "arn:aws:ssm:us-east-1:111111111111:parameter/dove/bucket-a/gate-secret"
+        );
+        assert_eq!(
+            resource(&stmts_b[3]),
+            "arn:aws:ssm:us-west-2:222222222222:parameter/dove/bucket-b/gate-secret"
+        );
+
+        // The kms statement stays "*" regardless — not a per-deployment ARN
+        // to compare, but confirm it doesn't accidentally start varying (or
+        // stop being "*") with the inputs either.
+        assert_eq!(resource(&stmts_a[4]), "*");
+        assert_eq!(resource(&stmts_b[4]), "*");
     }
 
     #[test]

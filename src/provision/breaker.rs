@@ -298,6 +298,39 @@ fn aws(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    // ── policy-scoping test helpers (CORE-004 pt5) ────────────────────────
+    // Same helpers as `provision::mod`'s test module — duplicated rather than
+    // shared (see that module's comment, and `destroy.rs`'s module docs, for
+    // why this crate treats that kind of small duplication as deliberate).
+
+    fn statements(policy_json: &str) -> Vec<Value> {
+        let v: Value = serde_json::from_str(policy_json).expect("valid policy JSON");
+        v["Statement"]
+            .as_array()
+            .expect("Statement is an array")
+            .clone()
+    }
+
+    fn actions(stmt: &Value) -> Vec<String> {
+        let mut v: Vec<String> = match &stmt["Action"] {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a
+                .iter()
+                .map(|x| x.as_str().expect("Action entries are strings").to_string())
+                .collect(),
+            other => panic!("unexpected Action shape: {other:?}"),
+        };
+        v.sort();
+        v
+    }
+
+    fn resource(stmt: &Value) -> &str {
+        stmt["Resource"]
+            .as_str()
+            .expect("Resource is a single string in these policies")
+    }
 
     #[test]
     fn kill_policy_scopes_to_the_gate() {
@@ -305,6 +338,64 @@ mod tests {
         assert!(p.contains("lambda:PutFunctionConcurrency"));
         assert!(p.contains("function:dove-gate-123")); // only the gate
         assert!(p.contains("logs:PutLogEvents"));
+
+        // Exact structure: 2 statements — throttle the one gate function,
+        // and log. The throttle action is scoped to the exact gate ARN
+        // (never "*", never a different function's ARN).
+        let stmts = statements(&p);
+        assert_eq!(stmts.len(), 2, "expected exactly 2 statements: {stmts:?}");
+
+        assert_eq!(actions(&stmts[0]), vec!["lambda:PutFunctionConcurrency"]);
+        assert_eq!(
+            resource(&stmts[0]),
+            "arn:aws:lambda:us-east-1:123:function:dove-gate-123"
+        );
+
+        assert_eq!(
+            actions(&stmts[1]),
+            vec![
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+            ]
+        );
+        assert_eq!(resource(&stmts[1]), "arn:aws:logs:*:123:*");
+
+        // The one action that actually mutates something (throttling a
+        // function to zero) is never wildcarded to "*" or to an
+        // account-wide function ARN pattern.
+        assert_ne!(resource(&stmts[0]), "*");
+        assert!(!resource(&stmts[0]).ends_with("function:*"));
+    }
+
+    #[test]
+    fn kill_policy_scoping_is_data_driven_not_hardcoded() {
+        // Control: a different gate ARN / account produces a different
+        // throttle-target ARN — proves the scoping comes from the
+        // arguments, not a hardcoded function name.
+        let a = kill_policy(
+            "arn:aws:lambda:us-east-1:111111111111:function:gate-a",
+            "111111111111",
+        );
+        let b = kill_policy(
+            "arn:aws:lambda:us-west-2:222222222222:function:gate-b",
+            "222222222222",
+        );
+        assert_ne!(a, b);
+
+        let stmts_a = statements(&a);
+        let stmts_b = statements(&b);
+        assert_eq!(
+            resource(&stmts_a[0]),
+            "arn:aws:lambda:us-east-1:111111111111:function:gate-a"
+        );
+        assert_eq!(
+            resource(&stmts_b[0]),
+            "arn:aws:lambda:us-west-2:222222222222:function:gate-b"
+        );
+        assert_ne!(resource(&stmts_a[0]), resource(&stmts_b[0]));
+        assert_eq!(resource(&stmts_a[1]), "arn:aws:logs:*:111111111111:*");
+        assert_eq!(resource(&stmts_b[1]), "arn:aws:logs:*:222222222222:*");
     }
 
     #[test]
