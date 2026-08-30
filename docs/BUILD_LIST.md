@@ -25,8 +25,8 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 | 1 | CORE-001 ✅ done | Honest one-file request and PIN boundaries | DOVE-001 |
 | 2 | CORE-002 ✅ done | Request browser preflight and bounded memory story | Safer uploads |
 | 3 | CORE-003 ✅ done | Request revoke/lifecycle API | DOVE-003 |
-| 4 | CORE-004 | Typed provision and destroy plans | DOVE-004, DOVE-007 |
-| 5 | CORE-005 | Reusable named input source | DOVE-005 |
+| 4 | CORE-004 ✅ done | Typed provision and destroy plans | DOVE-004, DOVE-007 |
+| 5 | CORE-005 ✅ done | Reusable named input source | DOVE-005 |
 | 6 | CORE-006 | Versioned backend helper protocol | DOVE-008 |
 | hold | CORE-007 | Build-time page theming contract | Deferred |
 | later | CORE-008 | Streaming/resumable browser request upload | Larger requests |
