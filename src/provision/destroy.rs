@@ -3,9 +3,10 @@
 //! split"). Same two-layer shape as `resolve.rs`'s `plan_provision`:
 //!
 //! - **Read layer** (`read_*` functions): one AWS CLI call each, routed
-//!   through [`io::read_call`], which asserts (debug builds) every call it's
-//!   given is on [`io::READ_ONLY_CALLS`] — the same "no delete/put ever
-//!   reaches the plan path" guarantee `resolve.rs` gives `plan_provision`.
+//!   through [`io::read_call`], which refuses (in every build, not just
+//!   debug) any call it's given that isn't on [`io::READ_ONLY_CALLS`] — the
+//!   same "no delete/put ever reaches the plan path" guarantee `resolve.rs`
+//!   gives `plan_provision`.
 //! - **Decision layer** (`derive_*`/`has_outstanding_items` functions): pure
 //!   functions from parsed JSON (or a presence/outstanding signal) to a
 //!   `ResourceAction` or a retained-note. Unit-tested below with sample JSON
@@ -140,10 +141,13 @@ pub fn plan_destroy(
     };
 
     // ── gate: Lambda + its role ────────────────────────────────────────────
+    // Captured (rather than inlined) because the origin-repoint risk line
+    // below also needs to know whether the gate Lambda is being deleted.
+    let gate_lambda_exists = io::read_lambda_function(profile, &gate_name)?.is_some();
     if let Some(a) = delete_if_present(
         "lambda",
         format!("lambda://function/{gate_name}"),
-        io::read_lambda_function(profile, &gate_name)?.is_some(),
+        gate_lambda_exists,
         &format!("the gate Lambda {gate_name}"),
     ) {
         deletes.push(a);
@@ -262,6 +266,7 @@ pub fn plan_destroy(
         args.delete_distribution,
         domain_hint.as_deref(),
     );
+    let dist_is_retained = dist_retained.is_some();
     if let Some(a) = dist_action {
         deletes.push(a);
     }
@@ -269,6 +274,24 @@ pub fn plan_destroy(
         retained.push(n);
     }
     if let Some(r) = dist_risk {
+        risks.push(r);
+    }
+
+    // The distribution is being RETAINED (not opted into deletion) while its
+    // one origin — the gate API and/or Lambda — is about to be deleted: spell
+    // out the consequence explicitly rather than leaving the operator to
+    // infer "front door up, origin gone" from two separate plan lines. Only
+    // fires when there's an actual retained distribution id to name; a
+    // distribution that's also being deleted (the front door torn down as a
+    // unit) or that doesn't exist at all carries no such risk.
+    let retained_dist_id = if dist_is_retained {
+        existing_dist_id.as_deref()
+    } else {
+        None
+    };
+    if let Some(r) =
+        derive_origin_repoint_risk(gate_lambda_exists, api_id.is_some(), retained_dist_id)
+    {
         risks.push(r);
     }
 
@@ -537,8 +560,9 @@ fn derive_table_disposition(
         (true, true) => (
             None,
             Some(format!(
-                "table {table} has un-expired shares/requests — retained (deleting it would \
-                 break their download/upload links)"
+                "table {table} has un-expired shares/requests — retained so a future \
+                 re-provision can resume these ids against the same table (outstanding \
+                 shares/requests exist)"
             )),
         ),
         (true, false) => (
@@ -566,8 +590,8 @@ fn derive_secret_disposition(
         (true, true) => (
             None,
             Some(format!(
-                "the gate secret at ssm:{secret_param} — retained (outstanding shares/requests \
-                 still need it to verify ids)"
+                "the gate secret at ssm:{secret_param} — retained so a future re-provision can \
+                 resume these ids against the same secret (outstanding shares/requests exist)"
             )),
         ),
         (true, false) => (
@@ -625,6 +649,30 @@ fn derive_distribution_disposition(
             "deletes the live CloudFront distribution serving {target} — this cannot be undone"
         )),
     )
+}
+
+/// PURE. When the plan deletes the gate's API and/or Lambda (either present)
+/// while the CloudFront distribution in front of them is being RETAINED, the
+/// distribution's only origin is about to go dead but the distribution itself
+/// keeps serving — every request through it will error until a re-provision
+/// repoints it at a fresh origin. `retained_dist_id` is the id of that
+/// retained distribution, or `None` — which the caller passes whenever there
+/// is no distribution at all, or the distribution is itself being deleted
+/// (the whole front door torn down as a unit, so this specific "up but
+/// erroring" risk doesn't apply). Either way, `None` is always a no-op here.
+fn derive_origin_repoint_risk(
+    gate_lambda_exists: bool,
+    gate_api_exists: bool,
+    retained_dist_id: Option<&str>,
+) -> Option<String> {
+    let dist_id = retained_dist_id?;
+    if !(gate_lambda_exists || gate_api_exists) {
+        return None;
+    }
+    Some(format!(
+        "the share domain (CloudFront {dist_id}) will return errors until you re-provision — \
+         its origin (the gate API) is being deleted"
+    ))
 }
 
 /// PURE. Whether any scanned item is un-expired (`expires_at > now`) — an
@@ -1248,6 +1296,41 @@ mod tests {
         let (_action, _retained, risk) =
             derive_distribution_disposition(Some("E123"), true, true, None);
         assert!(risk.unwrap().contains("E123"));
+    }
+
+    // ── origin-repoint risk (teardown/reuse composition gap) ──────────────
+
+    #[test]
+    fn origin_repoint_risk_fires_when_lambda_deleted_and_distribution_retained() {
+        let risk = derive_origin_repoint_risk(true, false, Some("E123"))
+            .expect("deleting the gate Lambda while the distribution survives is a real risk");
+        assert!(risk.contains("E123"));
+        assert!(risk.contains("re-provision"));
+        assert!(risk.contains("gate API"));
+    }
+
+    #[test]
+    fn origin_repoint_risk_fires_when_api_deleted_and_distribution_retained() {
+        let risk = derive_origin_repoint_risk(false, true, Some("E123"))
+            .expect("deleting the gate API while the distribution survives is a real risk");
+        assert!(risk.contains("E123"));
+    }
+
+    #[test]
+    fn origin_repoint_risk_absent_when_neither_lambda_nor_api_is_deleted() {
+        // Nothing about the origin is changing — no risk to report, even
+        // though a distribution id is known.
+        assert!(derive_origin_repoint_risk(false, false, Some("E123")).is_none());
+    }
+
+    #[test]
+    fn origin_repoint_risk_absent_without_a_retained_distribution_id() {
+        // `plan_destroy` passes `None` here for BOTH cases this covers:
+        // there's no known distribution at all, and the distribution is
+        // itself being deleted too (the whole front door torn down as a
+        // unit, so there's nothing left behind to 502). Either way, no
+        // distribution id to warn about means no risk line.
+        assert!(derive_origin_repoint_risk(true, true, None).is_none());
     }
 
     // ── outstanding-items scan ─────────────────────────────────────────────

@@ -94,6 +94,12 @@ pub fn front_gate(
                 .to_string();
             let mut cfg = v["DistributionConfig"].clone();
             merge_request_behaviors(&mut cfg, &page_fn_arn);
+            // A re-provision can follow a `destroy` that deleted the gate API
+            // (retaining the distribution): the new `apply_provision` mints a
+            // brand-new API Gateway with a brand-new `execute-api` hostname.
+            // Without repointing the origin here, the distribution keeps
+            // forwarding to the now-dead old origin and every request 502s.
+            set_origin_host(&mut cfg, origin_host);
 
             let tmp = std::env::temp_dir().join(format!("dove-dist-{dist_id}.json"));
             std::fs::write(&tmp, cfg.to_string())?;
@@ -411,6 +417,31 @@ fn merge_request_behaviors(config: &mut serde_json::Value, page_fn_arn: &str) {
     config["CacheBehaviors"]["Quantity"] = serde_json::json!(len);
 }
 
+/// Repoint the gate origin's `DomainName` to `origin_host`, **in place**,
+/// leaving everything else about the origin — and the rest of the
+/// `DistributionConfig` — untouched. PURE — no I/O; the reuse path in
+/// `front_gate` feeds it the LIVE fetched config alongside
+/// `merge_request_behaviors` so a re-provision can repoint an existing
+/// distribution at a freshly re-minted gate API without losing its custom
+/// domain/cert.
+///
+/// dove's distribution has exactly one origin: the gate API, whose stable id
+/// (`"gate"`, the same id every cache behavior's `TargetOriginId` references —
+/// see `cache_behavior`) is looked up rather than assumed to be index 0, so
+/// this can't accidentally repoint the wrong entry if the shape ever changes.
+/// The `Id` itself, `CustomOriginConfig`, and everything else on the origin
+/// are left exactly as fetched — only `DomainName` moves.
+fn set_origin_host(config: &mut serde_json::Value, origin_host: &str) {
+    const GATE_ORIGIN_ID: &str = "gate";
+    if let Some(items) = config["Origins"]["Items"].as_array_mut() {
+        for origin in items.iter_mut() {
+            if origin["Id"] == GATE_ORIGIN_ID {
+                origin["DomainName"] = serde_json::json!(origin_host);
+            }
+        }
+    }
+}
+
 /// The distribution config JSON. The **default** behavior is the dynamic gate (no
 /// caching, API Gateway origin). Three cached behaviors sit in front: `/d/*` (the
 /// share-agnostic page) and `/r/*` (the request-agnostic upload page) — each
@@ -583,7 +614,13 @@ mod tests {
             "Aliases": {"Quantity": 1, "Items": ["share.example.com"]},
             "Origins": {"Quantity": 1, "Items": [{
                 "Id": "gate",
-                "DomainName": "abc.execute-api.us-east-1.amazonaws.com"
+                "DomainName": "abc.execute-api.us-east-1.amazonaws.com",
+                "CustomOriginConfig": {
+                    "HTTPPort": 80,
+                    "HTTPSPort": 443,
+                    "OriginProtocolPolicy": "https-only",
+                    "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]}
+                }
             }]},
             "DefaultCacheBehavior": {
                 "TargetOriginId": "gate",
@@ -695,6 +732,67 @@ mod tests {
             cfg["CacheBehaviors"]["Quantity"].as_u64().unwrap() as usize,
             items.len()
         );
+    }
+
+    // ── reuse-path origin repoint (front_gate's teardown/reuse composition) ──
+    //
+    // A `destroy` that deletes the gate API but retains the distribution,
+    // followed by a re-provision that mints a brand-new API Gateway, must
+    // leave the distribution pointing at the NEW origin host — otherwise it
+    // keeps 502ing against the dead one forever.
+
+    #[test]
+    fn set_origin_host_repoints_the_origin_domain_only() {
+        let mut cfg = live_config_with_custom_domain();
+        set_origin_host(&mut cfg, "new-api-id.execute-api.us-east-1.amazonaws.com");
+
+        let origin = &cfg["Origins"]["Items"][0];
+        assert_eq!(
+            origin["DomainName"],
+            "new-api-id.execute-api.us-east-1.amazonaws.com"
+        );
+        // OriginId untouched — every cache behavior's TargetOriginId
+        // references it; changing it would orphan them.
+        assert_eq!(origin["Id"], "gate");
+        // CustomOriginConfig (and everything else about the origin) is
+        // preserved exactly.
+        assert_eq!(
+            origin["CustomOriginConfig"]["OriginProtocolPolicy"],
+            "https-only"
+        );
+        assert_eq!(origin["CustomOriginConfig"]["HTTPPort"], 80);
+        assert_eq!(origin["CustomOriginConfig"]["HTTPSPort"], 443);
+
+        // Everything else in the distribution is untouched too — same
+        // footgun guard as `merge_preserves_alias_and_cert`.
+        assert_eq!(
+            cfg["Aliases"]["Items"].as_array().unwrap(),
+            &vec![serde_json::json!("share.example.com")]
+        );
+        assert_eq!(
+            cfg["ViewerCertificate"]["ACMCertificateArn"],
+            "arn:aws:acm:us-east-1:000000000000:certificate/test"
+        );
+        assert_eq!(cfg["Comment"], "dove gate");
+    }
+
+    #[test]
+    fn set_origin_host_is_a_no_op_when_the_origin_id_is_unrecognized() {
+        // Defensive: an origin list that doesn't contain "gate" (shouldn't
+        // happen against a live dove distribution) must not panic or insert
+        // a new entry — it's simply left alone.
+        let mut cfg = serde_json::json!({
+            "Origins": {"Quantity": 1, "Items": [{
+                "Id": "something-else",
+                "DomainName": "unrelated.example.com"
+            }]}
+        });
+        set_origin_host(&mut cfg, "new-host.example.com");
+        assert_eq!(
+            cfg["Origins"]["Items"][0]["DomainName"],
+            "unrelated.example.com"
+        );
+        assert_eq!(cfg["Origins"]["Items"].as_array().unwrap().len(), 1);
     }
 
     // A second re-provision adds nothing and leaves Quantity stable.

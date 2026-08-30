@@ -3,8 +3,8 @@
 //! `provision_simple`/`provision_full` do to *this* account right now?" without
 //! mutating anything: every AWS call it issues is a `get-*`/`describe-*`/
 //! `list-*`/`head-*` — see `super::io::READ_ONLY_CALLS`, which every call in
-//! this file is checked against at runtime (`io::read_call`'s
-//! `debug_assert!`).
+//! this file is checked against at runtime, in every build profile
+//! (`io::read_call` refuses anything off the allowlist with an `Err`).
 //!
 //! Two layers, kept deliberately separate so the interesting part is testable
 //! without live AWS (acceptance #1: "planning performs no mutating AWS

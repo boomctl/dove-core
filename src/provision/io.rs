@@ -12,8 +12,9 @@
 //!   `scan` verb (asserted by this module's own test); see that test's
 //!   comment for the resulting enforcement change now that it's one shared,
 //!   unioned table instead of two independently-scoped ones.
-//! - [`read_call`] — the enforcement point: asserts (debug builds) that a
-//!   call's `(service, verb)` is in [`READ_ONLY_CALLS`] before shelling out.
+//! - [`read_call`] — the enforcement point: refuses (`Err`, in every build —
+//!   not just debug) a call whose `(service, verb)` isn't in
+//!   [`READ_ONLY_CALLS`] before shelling out.
 //! - [`aws`] — the raw `aws` CLI shell-out, with no allowlist check at all.
 //!   Both resolvers' `read_call` route through it; `destroy.rs`'s *mutating*
 //!   `apply_destroy` layer also calls it directly (legitimately — those calls
@@ -33,12 +34,12 @@ use serde_json::Value;
 use std::process::Command;
 
 /// The union of every `(service, verb)` pair `plan_provision` and
-/// `plan_destroy` (transitively) issue via [`read_call`]. `read_call` asserts
-/// (debug builds) that every call it's given matches one of these pairs, and
-/// this module's `read_only_calls_are_all_read_verbs` test asserts every verb
-/// in this table is itself get-/describe-/list-/head-/scan — together, a call
-/// added here that isn't actually read-only fails both the assertion at the
-/// call site and this table's own test.
+/// `plan_destroy` (transitively) issue via [`read_call`]. `read_call` refuses,
+/// in every build profile, any call it's given that doesn't match one of
+/// these pairs, and this module's `read_only_calls_are_all_read_verbs` test
+/// asserts every verb in this table is itself get-/describe-/list-/head-/scan
+/// — together, a call added here that isn't actually read-only fails both the
+/// check at the call site and this table's own test.
 pub(crate) const READ_ONLY_CALLS: &[(&str, &str)] = &[
     ("s3api", "head-bucket"),
     ("s3api", "get-public-access-block"),
@@ -66,17 +67,25 @@ pub(crate) const READ_ONLY_CALLS: &[(&str, &str)] = &[
 /// allowlist above. `sts get-caller-identity` (via `super::caller_identity`)
 /// is the one exception — it's an existing, already-audited read-only helper
 /// reused as-is rather than re-routed through this gate.
+///
+/// This is a release guarantee, not a debug-only check: acceptance criterion
+/// #1 ("planning issues only read verbs") must hold in a release build, where
+/// `debug_assert!` compiles out to nothing. Mirrors `resolve.rs`'s
+/// `assert_unique_action_ids`, which uses a runtime `bail!` for the same
+/// reason on a lesser invariant.
 pub(crate) fn read_call(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
     let service = args.first().copied().unwrap_or("");
     let verb = args.get(1).copied().unwrap_or("");
-    debug_assert!(
-        READ_ONLY_CALLS
-            .iter()
-            .any(|(s, v)| *s == service && *v == verb),
-        "a read-only resolver attempted a call outside the shared read-only allowlist: \
-         {service} {verb} — only the get-/describe-/list-/head-/scan verbs enumerated in \
-         READ_ONLY_CALLS may be issued from a read-only resolver"
-    );
+    if !READ_ONLY_CALLS
+        .iter()
+        .any(|(s, v)| *s == service && *v == verb)
+    {
+        bail!(
+            "only read verbs may reach read_call: {service} {verb} — only the \
+             get-/describe-/list-/head-/scan verbs enumerated in READ_ONLY_CALLS may be issued \
+             from a read-only resolver"
+        );
+    }
     aws(profile, args)
 }
 
@@ -352,5 +361,20 @@ mod tests {
                 "{service} {verb} is not a read-only verb"
             );
         }
+    }
+
+    // ── read_call's guard is a release guarantee, not a debug-only check ────
+
+    #[test]
+    fn read_call_refuses_a_non_listed_verb_with_an_error_not_a_panic() {
+        // A mutating verb reaching `read_call` must be refused via `Err` in
+        // every build profile — `debug_assert!` would compile out in release,
+        // silently letting it through to `aws(..)`. This never reaches the
+        // real `aws` CLI: the check happens before the shell-out.
+        let err = read_call(None, &["s3api", "delete-bucket", "--bucket", "x"])
+            .expect_err("a delete verb is not on READ_ONLY_CALLS and must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("s3api"));
+        assert!(msg.contains("delete-bucket"));
     }
 }
