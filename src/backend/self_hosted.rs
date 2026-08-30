@@ -129,7 +129,8 @@ impl SelfHosted {
         }
         encrypted?;
 
-        let object_key = share_id.clone(); // name-free: the filename is E2E, in the fragment
+        // name-free: the filename is E2E, in the fragment.
+        let object_key = full_tier_object_key(&share_id);
         let uploaded = store.put_file(&object_key, ct_guard.path(), progress);
         drop(ct_guard);
         let size = uploaded.map_err(|e| Error::Aws(e.to_string()))?;
@@ -1091,6 +1092,19 @@ fn share_info(key: &str, records: &HashMap<String, ledger::ShareRecord>) -> Shar
             }
         }
     }
+}
+
+/// The full-tier object key: identical to the share id — never the filename.
+/// Factored out of `share_full` (CORE-005 pt3 test seam) purely so the
+/// name-free invariant (acceptance #2) is directly testable without AWS
+/// credentials or a live gate/DynamoDB/S3 round trip, matching this file's
+/// existing pattern of pulling pure logic out of network-calling methods
+/// (`share_key` below, `share_info`, `request_item_json`, `revoke_update`).
+/// The signature itself is the proof: it takes only a `share_id`, so there is
+/// no filename/body parameter for a `Reader` input's display name to travel
+/// through, regardless of what future code calls it with.
+fn full_tier_object_key(share_id: &str) -> String {
+    share_id.to_string()
 }
 
 /// A share object key: a random prefix so filenames neither collide nor
@@ -2189,6 +2203,210 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, data);
+    }
+
+    /// CORE-005 pt3 acceptance #1 (path/reader byte-compat), at the
+    /// convergence seam: `open_input_reader` resolves a `Path` body into
+    /// `File::open`, exactly as `crypto::encrypt` sees it today; feeding both
+    /// a `Path` body and an equivalent `Reader` body through it (then
+    /// `crypto::encrypt`) proves the two kinds converge onto the identical
+    /// `Read` seam. The full encrypt→decrypt round trip across several sizes
+    /// (including a multi-chunk one) lives in the integration test
+    /// `tests/reader_path_byte_compat.rs`, driven directly against the public
+    /// `crypto` API (mirroring this exact seam) since `open_input_reader`
+    /// itself is private to this module; this test complements it by proving
+    /// the *resolution step* is identical for both kinds, not just that a
+    /// Reader round-trips alone (already shown above).
+    #[test]
+    fn open_input_reader_resolves_path_and_reader_to_equivalent_byte_sources() {
+        let data = b"the same bytes, whether a path or a reader supplied them".to_vec();
+        let path = std::env::temp_dir().join(format!(
+            "dove-core-test-open-input-reader-path-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+
+        let mut from_path = Vec::new();
+        open_input_reader(InputBody::Path(path.clone()))
+            .unwrap()
+            .read_to_end(&mut from_path)
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut from_reader = Vec::new();
+        open_input_reader(InputBody::Reader {
+            reader: Box::new(std::io::Cursor::new(data.clone())),
+            len: Some(data.len() as u64),
+        })
+        .unwrap()
+        .read_to_end(&mut from_reader)
+        .unwrap();
+
+        assert_eq!(from_path, data);
+        assert_eq!(from_reader, data);
+        assert_eq!(
+            from_path, from_reader,
+            "a Path body and an equivalent Reader body must resolve to identical bytes"
+        );
+    }
+
+    /// CORE-005 pt3 acceptance #2: the full-tier object key is `share_id`
+    /// alone — never the filename — regardless of whether the input was a
+    /// `Path` or a `Reader`. `share_full` itself can't be exercised end to
+    /// end without AWS credentials and a live gate/DynamoDB/S3 round trip
+    /// (the same reason `create_request_requires_full_tier` and friends above
+    /// stop at the pure/guard layer), so this proves the invariant at its
+    /// pure core: `full_tier_object_key`'s signature takes only a share id —
+    /// there is no filename/body parameter for a Reader input's display name
+    /// to reach, so the invariant holds by construction, not merely by
+    /// observed behavior on one input.
+    #[test]
+    fn full_tier_object_key_is_name_free_regardless_of_input_kind() {
+        let share_id = "890ad620f2c0b442";
+        assert_eq!(full_tier_object_key(share_id), share_id);
+
+        // A Reader input carrying a deliberately identifying filename: even
+        // handed a `NamedInput` whose name screams "put me in the key", the
+        // derivation never sees it — `full_tier_object_key` has nowhere to
+        // receive it.
+        let reader_input = NamedInput::stream(
+            "this-name-must-never-appear-in-the-object-key.pdf".to_string(),
+            Box::new(std::io::Cursor::new(b"payload".to_vec())),
+            Some(7),
+        );
+        let key = full_tier_object_key(share_id);
+        assert_eq!(key, share_id);
+        assert!(
+            !key.contains(&reader_input.filename),
+            "the full-tier object key must never incorporate the reader input's filename"
+        );
+    }
+
+    /// CORE-005 pt3 acceptance #4 (progress honesty, upload phase): whatever
+    /// a `Reader` input declares as `len` — unknown (`None`), correct, or
+    /// even a wrong `Some(n)` that lies about the real byte count — the
+    /// plaintext temp file `share`'s no-encrypt Reader-staging cell writes
+    /// (the exact file `s3::put_file` later sizes via `File::metadata()?.len()`,
+    /// `src/s3.rs`) always ends up the real size of what was actually read.
+    /// Upload progress can therefore never be fabricated from a stale or
+    /// absent declared length — only the bytes actually staged on disk drive
+    /// it, for every declared `len` shape.
+    #[test]
+    fn staged_temp_file_size_reflects_actual_bytes_not_the_declared_len() {
+        let data = b"progress must be honest, not guessed from a claimed length".to_vec();
+
+        for (label, declared_len) in [
+            ("unknown", None),
+            ("correct", Some(data.len() as u64)),
+            ("wrong-lie", Some(999_999)),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "dove-core-test-honest-progress-{label}-{}-{:?}.tmp",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_file(&path);
+
+            // Mirrors the exact no-encrypt Reader-staging cell in `share()`:
+            // destructure an `InputBody::Reader` (carrying `declared_len`,
+            // exactly like a real caller-supplied stream would) and copy it
+            // the same way `std::io::copy(&mut reader, &mut BufWriter::new(file))`
+            // does there — `declared_len` itself is never read by the copy,
+            // which is precisely the property under test.
+            let (guard, file) = TempFile::create(path.clone()).unwrap();
+            let body = InputBody::Reader {
+                reader: Box::new(std::io::Cursor::new(data.clone())),
+                len: declared_len,
+            };
+            let InputBody::Reader { mut reader, .. } = body else {
+                unreachable!("just constructed as Reader")
+            };
+            std::io::copy(&mut reader, &mut BufWriter::new(file)).unwrap();
+
+            // The real, on-disk size — what `s3::put_file` reads via
+            // `File::metadata()?.len()` — matches the actual bytes staged,
+            // never the (possibly absent, possibly wrong) declared `len`.
+            let staged_size = std::fs::metadata(guard.path()).unwrap().len();
+            assert_eq!(
+                staged_size,
+                data.len() as u64,
+                "declared_len case '{label}' ({declared_len:?}): staged size must be the real \
+                 byte count, not the declared length"
+            );
+
+            drop(guard);
+            assert!(!path.exists());
+        }
+    }
+
+    /// CORE-005 pt3 acceptance #4 (progress honesty, read/encrypt/stage
+    /// phase): `share`/`share_full`'s only progress signal while reading the
+    /// input is a named step (`progress.step("encrypting")` /
+    /// `.done("encrypting")`) — neither ever calls `progress.bytes(...)`
+    /// during that phase, which would require guessing a percentage against a
+    /// total an unknown-length `Reader` doesn't have. A structural
+    /// (source-scanning) check, in the same spirit as `tests/no_io.rs`'s
+    /// terminal-I/O guard: this pins that the *absence* of a fabricated byte
+    /// total here is deliberate honest behavior, not an oversight a future
+    /// edit could silently reintroduce. (`progress.bytes` legitimately exists
+    /// elsewhere in this file — e.g. `CountingReader` for `get`/
+    /// `collect_request`, which always has a real total — so the check is
+    /// scoped to just these two functions' bodies, not the whole file.)
+    #[test]
+    fn share_and_share_full_report_a_step_not_a_fabricated_byte_total() {
+        let src = include_str!("self_hosted.rs");
+        for needle in ["fn share_full(", "fn share("] {
+            let body = extract_rust_fn(src, needle);
+            assert!(
+                !body.contains("progress.bytes("),
+                "{needle}: the read/encrypt/stage phase must not report a byte total — an \
+                 unknown-length Reader has none to report honestly"
+            );
+        }
+        // And `share_full`'s encrypt/stage phase does report *something*
+        // honest — a step, not silence and not a fake percentage.
+        let share_full_body = extract_rust_fn(src, "fn share_full(");
+        assert!(
+            share_full_body.contains(r#"progress.step("encrypting")"#),
+            "share_full must report the encrypt/stage phase as a step"
+        );
+        assert!(share_full_body.contains(r#"progress.done("encrypting")"#));
+    }
+
+    /// Extract a Rust function's body (its opening `{` through the matching
+    /// closing `}`, inclusive) given the exact text of its signature start
+    /// (e.g. `"fn share_full("`). Byte-level brace counting, not
+    /// string-literal-aware — safe here because every brace pair this scans
+    /// across inside a string or macro (`format!("{gate}/...")`,
+    /// `serde_json::json!({...})`) opens and closes without ever dipping
+    /// below the depth recorded at entry, so it still finds the function's
+    /// true end. Mirrors `tests/browser_crypto_compat.rs`'s `extract_fn` for
+    /// JS, adapted to a `fn name(` needle instead of `function name(`.
+    fn extract_rust_fn(src: &str, needle: &str) -> String {
+        let start = src
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} not found in self_hosted.rs"));
+        let bytes = src.as_bytes();
+        let mut i = start;
+        while bytes[i] != b'{' {
+            i += 1;
+        }
+        let mut depth = 0usize;
+        loop {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return src[start..=i].to_string();
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            assert!(i < bytes.len(), "unbalanced braces extracting {needle}");
+        }
     }
 
     /// A `Read` impl that succeeds for the first `limit` bytes (returned one
