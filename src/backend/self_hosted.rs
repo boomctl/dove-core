@@ -69,7 +69,7 @@ impl SelfHosted {
     fn share_full(
         &self,
         store: &Store,
-        source: &Path,
+        body: InputBody,
         name: &str,
         ttl: Duration,
         downloads: u32,
@@ -105,17 +105,24 @@ impl SelfHosted {
             None => (fragment_secret, None),
         };
 
-        let ct = temp_ct_path();
+        // CORE-005 pt2: the ciphertext lands in a `TempFile` guard — 0600 at
+        // creation, removed on drop regardless of how this scope exits
+        // (including the `encrypted?` early return two lines down, which used
+        // to leak `ct` before this guard existed). `open_input_reader`
+        // resolves `body` (a path or a caller-supplied stream) into the same
+        // `Read` seam `crypto::encrypt` already accepted, so a path and an
+        // equivalent stream produce byte-compatible ciphertext.
+        let (ct_guard, ct_file) = TempFile::create(temp_ct_path())?;
         progress.step("encrypting");
         let encrypted = (|| -> Result<()> {
-            let reader = File::open(source)
-                .map_err(|e| Error::Other(format!("opening {}: {e}", source.display())))?;
-            let writer = BufWriter::new(
-                File::create(&ct)
-                    .map_err(|e| Error::Other(format!("creating {}: {e}", ct.display())))?,
-            );
-            crypto::encrypt(&content_key, crypto::DEFAULT_CHUNK, reader, writer)
-                .map_err(|e| Error::Other(e.to_string()))
+            let reader = open_input_reader(body)?;
+            crypto::encrypt(
+                &content_key,
+                crypto::DEFAULT_CHUNK,
+                reader,
+                BufWriter::new(ct_file),
+            )
+            .map_err(|e| Error::Other(e.to_string()))
         })();
         if encrypted.is_ok() {
             progress.done("encrypting");
@@ -123,8 +130,8 @@ impl SelfHosted {
         encrypted?;
 
         let object_key = share_id.clone(); // name-free: the filename is E2E, in the fragment
-        let uploaded = store.put_file(&object_key, &ct, progress);
-        let _ = std::fs::remove_file(&ct);
+        let uploaded = store.put_file(&object_key, ct_guard.path(), progress);
+        drop(ct_guard);
         let size = uploaded.map_err(|e| Error::Aws(e.to_string()))?;
 
         // The filename + trust (sender name, message) are encrypted with the
@@ -703,31 +710,26 @@ impl Transfer for SelfHosted {
             ));
         }
 
-        // Compatibility shim (CORE-005 pt1): resolve `req.input` into an
-        // effective path + filename. Real stream support (staging a Reader
-        // through a temp file) is CORE-005 Task 2 — until then a Reader input
-        // is a typed, legible error rather than a silent no-op.
-        let path = match &req.input.body {
-            InputBody::Path(p) => p.clone(),
-            InputBody::Reader { .. } => {
-                return Err(Error::Other(
-                    "stream input not yet supported (CORE-005 Task 2)".into(),
-                ));
-            }
-        };
-        let name = req.input.filename;
+        // CORE-005 pt2: resolve `req.input` into a filename + a body (a path
+        // or a caller-supplied stream) — both kinds now converge below onto
+        // the same temp-file staging, replacing the pt1 shim that rejected
+        // `InputBody::Reader` outright.
+        let NamedInput {
+            filename: name,
+            body,
+        } = req.input;
         if name.is_empty() {
-            return Err(Error::Other(format!(
-                "{} has no usable filename",
-                path.display()
-            )));
+            return Err(Error::Other(match &body {
+                InputBody::Path(p) => format!("{} has no usable filename", p.display()),
+                InputBody::Reader { .. } => "this input has no usable filename".into(),
+            }));
         }
         let store = self.store()?;
 
         if self.cfg.is_full() {
             return self.share_full(
                 &store,
-                &path,
+                body,
                 &name,
                 req.expires,
                 req.downloads.unwrap_or(100),
@@ -747,38 +749,58 @@ impl Transfer for SelfHosted {
                 dur::human(req.expires)
             )));
         }
-        let (upload_path, ct_temp, fragment) = if req.encrypt {
-            let content_key = crypto::gen_key();
-            let ct = temp_ct_path();
-            progress.step("encrypting");
-            let encrypted = (|| -> Result<()> {
-                let reader = File::open(&path)
-                    .map_err(|e| Error::Other(format!("opening {}: {e}", path.display())))?;
-                let writer = BufWriter::new(
-                    File::create(&ct)
-                        .map_err(|e| Error::Other(format!("creating {}: {e}", ct.display())))?,
-                );
-                crypto::encrypt(&content_key, crypto::DEFAULT_CHUNK, reader, writer)
+
+        // Convergence table (CORE-005 design "Convergence"):
+        //   encrypted (any input)     -> crypto::encrypt into a ciphertext
+        //                                `TempFile` (0600, same seam as
+        //                                `share_full`).
+        //   simple, no-encrypt, Path  -> `put_file` reads it DIRECTLY —
+        //                                preserved exactly, no temp file.
+        //   simple, no-encrypt,
+        //   Reader                    -> `io::copy` into a plaintext
+        //                                `TempFile` (0600) — the only new
+        //                                temp file this task introduces.
+        let (upload_path, temp_guard, fragment): (PathBuf, Option<TempFile>, Option<String>) =
+            if req.encrypt {
+                let content_key = crypto::gen_key();
+                let (guard, file) = TempFile::create(temp_ct_path())?;
+                progress.step("encrypting");
+                let encrypted = (|| -> Result<()> {
+                    let reader = open_input_reader(body)?;
+                    crypto::encrypt(
+                        &content_key,
+                        crypto::DEFAULT_CHUNK,
+                        reader,
+                        BufWriter::new(file),
+                    )
                     .map_err(|e| Error::Other(e.to_string()))
-            })();
-            if encrypted.is_ok() {
-                progress.done("encrypting");
-            }
-            encrypted?;
-            (
-                ct.clone(),
-                Some(ct),
-                Some(crypto::key_to_fragment(&content_key)),
-            )
-        } else {
-            (path.clone(), None, None)
-        };
+                })();
+                if encrypted.is_ok() {
+                    progress.done("encrypting");
+                }
+                encrypted?;
+                let path = guard.path().to_path_buf();
+                (
+                    path,
+                    Some(guard),
+                    Some(crypto::key_to_fragment(&content_key)),
+                )
+            } else {
+                match body {
+                    InputBody::Path(p) => (p, None, None),
+                    InputBody::Reader { mut reader, .. } => {
+                        let (guard, file) = TempFile::create(temp_plain_path())?;
+                        std::io::copy(&mut reader, &mut BufWriter::new(file))
+                            .map_err(|e| Error::Other(format!("staging the input: {e}")))?;
+                        let path = guard.path().to_path_buf();
+                        (path, Some(guard), None)
+                    }
+                }
+            };
 
         let object_key = share_key(&name);
         let uploaded = store.put_file(&object_key, &upload_path, progress);
-        if let Some(t) = ct_temp {
-            let _ = std::fs::remove_file(t);
-        }
+        drop(temp_guard);
         let size = uploaded.map_err(|e| Error::Aws(e.to_string()))?;
 
         let mut link = store.presign_get(&object_key, req.expires);
@@ -956,6 +978,96 @@ fn temp_ct_path() -> PathBuf {
     getrandom::getrandom(&mut b).expect("OS RNG unavailable");
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     std::env::temp_dir().join(format!("dove-{hex}.zip"))
+}
+
+/// A unique temp path for the plaintext staged from a `Reader` input in the
+/// simple, no-encrypt tier (CORE-005 pt2) — the only new temp file the
+/// convergence introduces; a `Path` input in that tier skips staging
+/// entirely (`put_file` reads it directly).
+fn temp_plain_path() -> PathBuf {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).expect("OS RNG unavailable");
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    std::env::temp_dir().join(format!("dove-{hex}.tmp"))
+}
+
+/// RAII guard for a temp file dove stages before upload — the ciphertext
+/// `share`/`share_full` write via `crypto::encrypt`, or the plaintext staged
+/// from a `Reader` input. Closes two gaps the CORE-005 design flagged
+/// ("Temp-file hardening"):
+///
+/// - **0600 at creation.** `create` chmods the file before any bytes are
+///   written, reusing the same `Permissions::from_mode(0o600)` pattern
+///   `request_ledger::set_private` uses for `requests.json`. Default
+///   `File::create` perms (~0644, umask-dependent) would otherwise leave
+///   plaintext or ciphertext group/world-readable for the file's whole
+///   lifetime.
+/// - **Drop-based cleanup.** `remove_file` runs whenever this guard goes out
+///   of scope — including an `?` early return from a failed encrypt/stage —
+///   not only the call site that used to run `remove_file` manually after
+///   `put_file`. That closes the pre-existing leak where the full-tier
+///   `encrypted?` early return skipped the old manual cleanup entirely,
+///   leaving the temp ciphertext on disk on an encrypt failure.
+///
+/// Idempotent by construction: a `NotFound` on drop is the expected shape of
+/// the success path (the caller may already have consumed the file), not an
+/// error — and since `Drop` has no error channel to report through, every
+/// `remove_file` outcome here is best-effort, same as the manual
+/// `let _ = std::fs::remove_file(...)` call sites this replaces.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    /// Create (or truncate) the file at `path`, lock it to 0600 before any
+    /// bytes are written, and hand back both the guard and the open handle
+    /// to write into.
+    fn create(path: PathBuf) -> Result<(Self, File)> {
+        let file = File::create(&path)
+            .map_err(|e| Error::Other(format!("creating {}: {e}", path.display())))?;
+        set_temp_private(&path)?;
+        Ok((Self(path), file))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Lock a staged temp file (ciphertext or plaintext) down to the owner
+/// (0600) — the same `from_mode(0o600)` pattern `request_ledger.rs` uses for
+/// `requests.json`.
+#[cfg(unix)]
+fn set_temp_private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| Error::Other(format!("chmod 600 {}: {e}", path.display())))
+}
+#[cfg(not(unix))]
+fn set_temp_private(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Resolve a `NamedInput`'s body into a byte source for `crypto::encrypt` (or
+/// `io::copy`, for the no-encrypt Reader-staging cell): a `Path` opens the
+/// file, mirroring the historical `File::open(source)`; a `Reader` is
+/// already a stream and is handed through unchanged. Both converge on the
+/// same staging call right after, so a path and an equivalent stream produce
+/// byte-compatible containers (CORE-005 acceptance #1) — `crypto.rs` never
+/// sees which kind of input it got.
+fn open_input_reader(body: InputBody) -> Result<Box<dyn Read>> {
+    match body {
+        InputBody::Path(p) => {
+            let f = File::open(&p)
+                .map_err(|e| Error::Other(format!("opening {}: {e}", p.display())))?;
+            Ok(Box::new(f))
+        }
+        InputBody::Reader { reader, .. } => Ok(reader),
+    }
 }
 
 /// Map one S3 listing key (matched against the local ledger) to a
@@ -1907,42 +2019,199 @@ mod tests {
         assert!(err.to_string().contains("PIN"), "{err}");
     }
 
-    /// CORE-005 pt1: a `Reader` input hits the compatibility shim's typed
-    /// error rather than being silently ignored or panicking. This locks the
-    /// shim boundary — CORE-005 Task 2 replaces this branch with real temp-file
-    /// staging, and should have to change this test to do it.
+    /// CORE-005 pt2: `TempFile::create` chmods before any bytes are written —
+    /// proven for both shapes this task stages (ciphertext via
+    /// `crypto::encrypt`, plaintext via `io::copy`) since both go through the
+    /// same guard.
     #[test]
-    fn share_of_a_stream_input_is_the_not_yet_supported_error() {
-        let cfg = SelfHostedConfig {
-            bucket: "b".into(),
-            region: "us-east-1".into(),
-            profile: None,
-            endpoint: None,
-            table: None,
-            gate_url: None, // not full tier
-            distribution_id: None,
-        };
-        let backend = Backend::self_hosted("default", &cfg).unwrap();
-        let sh = SelfHosted::from_backend(&backend).unwrap();
+    fn temp_file_is_created_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "dove-core-test-mode-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
 
-        let result = sh.share(
-            ShareRequest {
-                input: NamedInput::stream("report.pdf".into(), Box::new(std::io::empty()), Some(0)),
-                expires: Duration::from_secs(3600),
-                encrypt: false,
-                downloads: None,
-                pin: None,
-                from: None,
-                message: None,
-            },
-            &crate::progress::Silent,
+        let (guard, _file) = TempFile::create(path.clone()).unwrap();
+        let mode = std::fs::metadata(guard.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// Cleanup on success: once the guard is dropped (mirroring what happens
+    /// right after `put_file` returns in `share`/`share_full`), the temp file
+    /// is gone.
+    #[test]
+    fn temp_file_is_removed_on_drop_after_success() {
+        let path = std::env::temp_dir().join(format!(
+            "dove-core-test-success-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let (guard, _file) = TempFile::create(path.clone()).unwrap();
+        assert!(path.exists());
+        drop(guard);
+        assert!(!path.exists(), "TempFile::drop must remove the file");
+    }
+
+    /// A repeat drop-equivalent (removing an already-removed path) must not
+    /// panic — the guard's cleanup is idempotent, so a caller that also
+    /// removes the file early (as `share`/`share_full` do via `drop(guard)`
+    /// right after `put_file`) never double-fails.
+    #[test]
+    fn temp_file_drop_after_the_file_is_already_gone_is_a_silent_no_op() {
+        let path = std::env::temp_dir().join(format!(
+            "dove-core-test-idempotent-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let (guard, _file) = TempFile::create(path.clone()).unwrap();
+        std::fs::remove_file(&path).unwrap(); // simulate an early manual removal
+        drop(guard); // must not panic on the resulting NotFound
+        assert!(!path.exists());
+    }
+
+    /// A reader that fails partway through, driven through the exact shape
+    /// `share_full`'s encrypt closure uses (`TempFile::create` then
+    /// `crypto::encrypt`, returning early via `?` on failure): proves the
+    /// Drop guard cleans up the ciphertext even when `crypto::encrypt` itself
+    /// errors — the leak `CORE-005-design.md` calls out (the old manual
+    /// `remove_file` ran only after `put_file`, never on this early return).
+    #[test]
+    fn ciphertext_temp_file_is_removed_after_encrypt_fails_mid_stream() {
+        let path = std::env::temp_dir().join(format!(
+            "dove-core-test-encrypt-fail-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let result: Result<()> = (|| {
+            let (guard, file) = TempFile::create(path.clone())?;
+            let reader = FailAfter { sent: 0, limit: 10 };
+            crypto::encrypt(
+                &[7u8; 32],
+                crypto::DEFAULT_CHUNK,
+                reader,
+                BufWriter::new(file),
+            )
+            .map_err(|e| Error::Other(e.to_string()))?;
+            drop(guard); // unreachable: encrypt above always errors first
+            Ok(())
+        })();
+
+        assert!(result.is_err(), "the injected reader must fail the encrypt");
+        assert!(
+            !path.exists(),
+            "the Drop guard must clean up the ciphertext temp file even on an encrypt failure"
         );
-        let err = match result {
-            Err(e) => e,
-            Ok(_) => panic!("expected the shim to reject a Reader input"),
+    }
+
+    /// Same proof for the new no-encrypt Reader-staging cell: `io::copy`
+    /// failing partway through must still leave no plaintext temp file
+    /// behind.
+    #[test]
+    fn plaintext_temp_file_is_removed_after_staging_fails_mid_stream() {
+        let path = std::env::temp_dir().join(format!(
+            "dove-core-test-stage-fail-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let result: Result<()> = (|| {
+            let (guard, file) = TempFile::create(path.clone())?;
+            let mut reader: Box<dyn Read> = Box::new(FailAfter { sent: 0, limit: 10 });
+            std::io::copy(&mut reader, &mut BufWriter::new(file))
+                .map_err(|e| Error::Other(format!("staging the input: {e}")))?;
+            drop(guard); // unreachable: io::copy above always errors first
+            Ok(())
+        })();
+
+        assert!(result.is_err(), "the injected reader must fail the copy");
+        assert!(
+            !path.exists(),
+            "the Drop guard must clean up the plaintext temp file even on a staging failure"
+        );
+    }
+
+    /// The new no-encrypt Reader-staging cell (CORE-005 pt2's only new temp
+    /// file) preserves bytes exactly and is mode 0600, same as the
+    /// ciphertext staging above.
+    #[test]
+    fn plaintext_staging_preserves_reader_bytes_and_is_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "dove-core-test-stage-ok-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let data = b"hello dove reader input".to_vec();
+
+        let (guard, file) = TempFile::create(path.clone()).unwrap();
+        {
+            let mut writer = BufWriter::new(file);
+            std::io::copy(&mut &data[..], &mut writer).unwrap();
+        }
+        let mode = std::fs::metadata(guard.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(guard.path()).unwrap(), data);
+
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    /// `open_input_reader` is the seam a `Path` and a `Reader` both flow
+    /// through before staging — proving it round-trips a `Reader`'s bytes
+    /// unchanged (a `Path`'s equivalence is already exercised by every
+    /// existing path-based share test, which this task leaves unregressed).
+    #[test]
+    fn open_input_reader_passes_a_reader_body_through_unchanged() {
+        let data = b"stream bytes, unchanged".to_vec();
+        let body = InputBody::Reader {
+            reader: Box::new(std::io::Cursor::new(data.clone())),
+            len: Some(data.len() as u64),
         };
-        assert!(matches!(err, Error::Other(_)));
-        assert!(err.to_string().contains("CORE-005 Task 2"), "{err}");
+        let mut reader = open_input_reader(body).unwrap();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, data);
+    }
+
+    /// A `Read` impl that succeeds for the first `limit` bytes (returned one
+    /// byte at a time, worst case for chunked readers) and then errors — used
+    /// to prove the `TempFile` guard's Drop cleans up on a mid-stream
+    /// failure, in both the encrypt (`crypto::encrypt`) and stage
+    /// (`io::copy`) shapes.
+    struct FailAfter {
+        sent: usize,
+        limit: usize,
+    }
+    impl Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.sent >= self.limit {
+                return Err(std::io::Error::other("forced failure for a cleanup test"));
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = 0;
+            self.sent += 1;
+            Ok(1)
+        }
     }
 
     #[test]
