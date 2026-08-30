@@ -208,7 +208,12 @@ pub fn provision_breaker(
 }
 
 /// The kill-switch role's policy: throttle just the gate function, and log.
-fn kill_policy(gate_arn: &str, account: &str) -> String {
+///
+/// `pub(crate)`: also the expected-value the planning resolver
+/// (`provision::resolve`, CORE-004 pt2) compares a live breaker role's policy
+/// against, so a plan can tell Create/Update/Reuse apart without duplicating
+/// this policy's shape in a second place.
+pub(crate) fn kill_policy(gate_arn: &str, account: &str) -> String {
     format!(
         r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"lambda:PutFunctionConcurrency","Resource":"{gate_arn}"}},{{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"arn:aws:logs:*:{account}:*"}}]}}"#
     )

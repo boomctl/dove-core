@@ -26,11 +26,14 @@ pub mod cloudfront;
 pub mod domain;
 pub mod gate;
 pub mod plan;
+pub mod resolve;
 
 use crate::config::SelfHostedConfig;
 use crate::progress::Progress;
 use anyhow::{anyhow, bail, Context, Result};
 use std::process::Command;
+
+pub use resolve::plan_provision;
 
 pub struct ProvisionArgs {
     /// Override the derived bucket name (default `dove-shares-<account-id>`).
