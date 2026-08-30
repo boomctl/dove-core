@@ -20,7 +20,11 @@ use zip::ZipWriter;
 /// Gate invocations in a 5-minute window that trip the breaker. Generous vs real
 /// use (a busy share is a few hundred), below the throttle's ceiling (25 req/s ×
 /// 300s = 7500), so a sustained flood trips within minutes.
-const FLOOD_THRESHOLD: &str = "5000";
+///
+/// `pub(crate)`: also the expected value the planning resolver
+/// (`provision::resolve`, CORE-004 pt2) compares a live breaker alarm's
+/// `Threshold` against, so the two can't silently drift apart.
+pub(crate) const FLOOD_THRESHOLD: &str = "5000";
 
 const LAMBDA_TRUST: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#;
 

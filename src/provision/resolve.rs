@@ -1017,13 +1017,25 @@ fn derive_cloudfront_distribution_action(
 }
 
 fn alarm_matches(alarm: &Value, gate_function: &str, topic_arn: &str) -> bool {
+    // `breaker::FLOOD_THRESHOLD` is the expected value provision_breaker
+    // actually sets — comparing against it (rather than a bare literal here)
+    // means the two can't silently drift apart. `.ok()` on the parse (rather
+    // than `.expect`/`.unwrap`) keeps this function panic-free even though
+    // the constant is, in practice, always a valid float: a parse failure
+    // just makes this comparison (safely) never match, rather than crash.
+    let expected_threshold = breaker::FLOOD_THRESHOLD.parse::<f64>().ok();
     alarm["Namespace"] == "AWS/Lambda"
         && alarm["MetricName"] == "Invocations"
         && alarm["Statistic"] == "Sum"
         && alarm["Period"].as_u64() == Some(300)
         && alarm["EvaluationPeriods"].as_u64() == Some(1)
-        && alarm["Threshold"].as_f64() == Some(5000.0)
+        && alarm["Threshold"].as_f64() == expected_threshold
         && alarm["ComparisonOperator"] == "GreaterThanThreshold"
+        // `notBreaching` (not the default `missing`) matters: without it, a
+        // gap in the Invocations metric during a quiet period could leave
+        // the alarm's state ambiguous/breaching instead of staying OK — real
+        // drift a reused-without-checking alarm would carry silently.
+        && alarm["TreatMissingData"] == "notBreaching"
         && alarm["Dimensions"]
             .as_array()
             .map(|d| {
@@ -1293,6 +1305,20 @@ mod tests {
     }
 
     #[test]
+    fn gate_role_policy_scoped_to_a_different_bucket_is_update() {
+        // A live policy generated for a different bucket than the one this
+        // plan targets — catches an argument-order slip at the
+        // `derive_policy_action` call site in `plan_provision` (the
+        // gate-role policy call was previously only exercised via the
+        // matching/Reuse case above).
+        let expected = super::super::gate_role_policy("123", "us-east-1", "t", "b");
+        let drifted = super::super::gate_role_policy("123", "us-east-1", "t", "other-bucket");
+        let current: Value = serde_json::from_str(&drifted).unwrap();
+        let a = derive_policy_action("iam", "id".into(), Some(&current), &expected, "x").unwrap();
+        assert_eq!(a.verb, Verb::Update);
+    }
+
+    #[test]
     fn breaker_role_policy_matching_the_real_generator_is_reuse() {
         let expected = breaker::kill_policy("arn:aws:lambda:us-east-1:123:function:g", "123");
         let current: Value = serde_json::from_str(&expected).unwrap();
@@ -1499,6 +1525,7 @@ mod tests {
             "Namespace": "AWS/Lambda", "MetricName": "Invocations", "Statistic": "Sum",
             "Period": 300, "EvaluationPeriods": 1, "Threshold": threshold,
             "ComparisonOperator": "GreaterThanThreshold",
+            "TreatMissingData": "notBreaching",
             "Dimensions": [{"Name": "FunctionName", "Value": function}],
             "AlarmActions": [topic_arn]
         })
@@ -1527,6 +1554,25 @@ mod tests {
     #[test]
     fn alarm_scoped_to_a_different_function_is_update() {
         let current = alarm_json(5000.0, "some-other-function", "arn:topic");
+        let a = derive_cloudwatch_alarm_action("n", Some(&current), "g", "arn:topic");
+        assert_eq!(a.verb, Verb::Update);
+    }
+
+    #[test]
+    fn alarm_wrong_treat_missing_data_is_update() {
+        // Identical to the matching case except TreatMissingData — real drift
+        // (a reused alarm could spuriously breach in a quiet period), and
+        // easy to miss since it doesn't show up in any of the other fields.
+        let mut current = alarm_json(5000.0, "g", "arn:topic");
+        current["TreatMissingData"] = json!("breaching");
+        let a = derive_cloudwatch_alarm_action("n", Some(&current), "g", "arn:topic");
+        assert_eq!(a.verb, Verb::Update);
+    }
+
+    #[test]
+    fn alarm_missing_treat_missing_data_is_update() {
+        let mut current = alarm_json(5000.0, "g", "arn:topic");
+        current.as_object_mut().unwrap().remove("TreatMissingData");
         let a = derive_cloudwatch_alarm_action("n", Some(&current), "g", "arn:topic");
         assert_eq!(a.verb, Verb::Update);
     }
