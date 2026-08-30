@@ -24,6 +24,7 @@ pub mod apigw;
 pub mod apply;
 pub mod breaker;
 pub mod cloudfront;
+pub mod destroy;
 pub mod domain;
 pub mod gate;
 pub mod plan;
@@ -36,6 +37,7 @@ use plan::Tier;
 use std::process::Command;
 
 pub use apply::apply_provision;
+pub use destroy::{apply_destroy, plan_destroy, DestroyArgs};
 pub use resolve::plan_provision;
 
 pub struct ProvisionArgs {
