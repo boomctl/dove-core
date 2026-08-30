@@ -97,7 +97,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 
 ## CORE-004 — Model provisioning and teardown as typed plans
 
-**Priority:** P1
+**Priority:** P1 — **✅ DONE:** typed `ProvisionPlan`/`DestroyPlan` + NUL-delimited sorted `fingerprint` (`src/provision/plan.rs`); read-only `plan_provision` resolver (`resolve.rs`); `apply_provision` drift-refusal with `provision_full`/`provision_simple` re-expressed byte-identically over plan+apply, plus `front_gate` recreate/repoint-on-missing (`apply.rs`, `cloudfront.rs`); `plan_destroy`/`apply_destroy` teardown with safe-default retention (non-empty bucket + live table/secret) and fresh-read re-derivation at apply time (`destroy.rs`); IAM scope tests; shared read funnel (`io.rs`) with one release-enforced `READ_ONLY_CALLS`. All 4 acceptance criteria met; whole-branch reviewed (opus) + fixed. 209 lib tests.
 
 **Problem:** core provisioning is non-interactive but does not expose a complete read-only plan or teardown model for a caller to confirm safely.
 
