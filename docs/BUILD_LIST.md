@@ -112,7 +112,7 @@ This list excludes a desktop application, hosted Dove service, accounts, billing
 
 ## CORE-005 — Introduce a reusable named input source
 
-**Priority:** P2
+**Priority:** P2 — **✅ DONE (branch `core-005`, pending merge):** `NamedInput{filename, body: Path|Reader{reader,len}}` + `ShareRequest.input` (`transfer.rs`); `TempFile` RAII (0600-before-bytes, Drop cleanup — closes a pre-existing encrypt-error temp leak) converging path & reader through one `crypto::encrypt` seam (`self_hosted.rs`, crypto.rs/s3.rs untouched); full-tier key stays name-free; honest progress (upload total = staged size; unknown-len stream = step, never a fabricated %); path/reader byte-compat tests. Whole-branch reviewed (opus). 225 lib tests.
 
 **Problem:** `ShareRequest` requires a filesystem path, which forces every non-file producer to invent its own temporary-file policy.
 
