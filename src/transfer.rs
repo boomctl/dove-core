@@ -34,18 +34,20 @@ pub enum InputBody {
 }
 
 impl NamedInput {
-    /// Build from a local path. The filename is the path's final component
-    /// (lossily converted if it isn't valid Unicode — a cosmetic difference
-    /// from the historical `to_str()` check, which rejected non-UTF-8 names
-    /// outright). A path with no file-name component (e.g. `/`, `..`) yields
-    /// an empty filename, mirroring the historical `file_name()` miss:
-    /// callers reject an empty filename the same way they rejected the old
-    /// `None`.
+    /// Build from a local path. The filename is the path's final component,
+    /// requiring valid Unicode — this mirrors the historical `to_str()` check
+    /// exactly: a path with no file-name component (e.g. `/`, `..`) OR a
+    /// non-UTF-8 name both yield an empty filename, which callers reject the
+    /// same way they rejected the old `None` ("has no usable filename"). We do
+    /// NOT lossily convert: a mangled recipient-facing name is worse than a
+    /// clean rejection, and it would silently change behavior for names the
+    /// old path input refused.
     pub fn from_path(p: impl Into<PathBuf>) -> Self {
         let path = p.into();
         let filename = path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
             .unwrap_or_default();
         Self {
             filename,
@@ -152,6 +154,23 @@ mod tests {
     fn from_path_with_no_file_name_component_yields_an_empty_filename() {
         let input = NamedInput::from_path("..");
         assert_eq!(input.filename, "");
+        assert!(matches!(input.body, InputBody::Path(_)));
+    }
+
+    /// A non-UTF-8 file name must yield an empty filename (→ rejected one layer
+    /// up), matching the historical `file_name().and_then(to_str())` check that
+    /// returned `None` for such names. We deliberately do NOT lossily accept a
+    /// mangled name: that would silently share files the old path input refused.
+    #[cfg(unix)]
+    #[test]
+    fn from_path_with_non_utf8_file_name_yields_an_empty_filename() {
+        use std::os::unix::ffi::OsStrExt;
+        let os = std::ffi::OsStr::from_bytes(b"bad\xffname.txt");
+        let input = NamedInput::from_path(PathBuf::from(os));
+        assert_eq!(
+            input.filename, "",
+            "non-UTF-8 names must not be lossily accepted"
+        );
         assert!(matches!(input.body, InputBody::Path(_)));
     }
 
