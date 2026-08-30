@@ -21,6 +21,7 @@
 //!   caller (the CLI) owns persisting it.
 
 pub mod apigw;
+pub mod apply;
 pub mod breaker;
 pub mod cloudfront;
 pub mod domain;
@@ -31,8 +32,10 @@ pub mod resolve;
 use crate::config::SelfHostedConfig;
 use crate::progress::Progress;
 use anyhow::{anyhow, bail, Context, Result};
+use plan::Tier;
 use std::process::Command;
 
+pub use apply::apply_provision;
 pub use resolve::plan_provision;
 
 pub struct ProvisionArgs {
@@ -46,21 +49,19 @@ pub struct ProvisionArgs {
 /// user/key. `profile` is already resolved (the CLI's interactive
 /// `choose_profile` ran before this, if at all) and the operator already
 /// confirmed.
+///
+/// Re-expressed (CORE-004 pt3) over the plan/apply split: builds a read-only
+/// `ProvisionPlan` and hands it to `apply_provision`, which re-resolves and
+/// refuses on drift before running the mutations. The no-drift path's AWS
+/// calls, order, and resulting config are unchanged from before the split.
 pub fn provision_simple(
     args: &ProvisionArgs,
     profile: Option<String>,
     progress: &dyn Progress,
 ) -> Result<SelfHostedConfig> {
-    let (_account, bucket) = base_provision(args, profile.as_deref(), progress)?;
-    Ok(SelfHostedConfig {
-        bucket,
-        region: args.region.clone(),
-        profile,
-        endpoint: None,
-        table: None,
-        gate_url: None,
-        distribution_id: None,
-    })
+    let plan = plan_provision(args, Tier::Simple, profile.as_deref(), None)
+        .context("planning the simple-tier provision")?;
+    apply::apply_provision(&plan, args, profile, None, progress)
 }
 
 /// Provision the full tier: the simple tier's bucket, plus the gate (DynamoDB +
@@ -73,63 +74,20 @@ pub fn provision_simple(
 /// (set by `domain add`) instead of reverting to the bare `*.cloudfront.net`
 /// domain, and reuse the existing CloudFront distribution instead of minting a
 /// second one.
+///
+/// Re-expressed (CORE-004 pt3) over the plan/apply split: builds a read-only
+/// `ProvisionPlan` and hands it to `apply_provision`, which re-resolves and
+/// refuses on drift before running the mutations. The no-drift path's AWS
+/// calls, order, and resulting config are unchanged from before the split.
 pub fn provision_full(
     args: &ProvisionArgs,
     profile: Option<String>,
     existing: Option<SelfHostedConfig>,
     progress: &dyn Progress,
 ) -> Result<SelfHostedConfig> {
-    let (account, bucket) = base_provision(args, profile.as_deref(), progress)?;
-
-    let prior_gate_url = existing.as_ref().and_then(|c| c.gate_url.clone());
-    let existing_dist = existing.and_then(|c| c.distribution_id);
-
-    let infra = build_full_infra(
-        profile.as_deref(),
-        &account,
-        &bucket,
-        &args.region,
-        existing_dist.as_deref(),
-        progress,
-    )?;
-
-    // Upgrade the scoped signing user so `dove share` can register a share's
-    // policy row in DynamoDB with its own key — no operator credentials at share
-    // time. Provisioning is the only step that still needs the operator profile.
-    progress.step("scoped key · gate write");
-    let scoped = share_policy_full(&bucket, &args.region, &account, &infra.table);
-    aws_ok(
-        profile.as_deref(),
-        &[
-            "iam",
-            "put-user-policy",
-            "--user-name",
-            &bucket,
-            "--policy-name",
-            "dove-share",
-            "--policy-document",
-            &scoped,
-        ],
-        &[],
-    )?;
-    progress.done("scoped key · gate write");
-
-    // If a custom domain was already added (`dove domain add`), keep it — don't
-    // revert to the *.cloudfront.net URL on a re-provision.
-    let gate_url = match prior_gate_url {
-        Some(existing) if !existing.contains(".cloudfront.net") => existing,
-        _ => infra.gate_url,
-    };
-
-    Ok(SelfHostedConfig {
-        bucket,
-        region: args.region.clone(),
-        profile,
-        endpoint: None,
-        table: Some(infra.table),
-        gate_url: Some(gate_url),
-        distribution_id: infra.distribution_id,
-    })
+    let plan = plan_provision(args, Tier::Full, profile.as_deref(), existing.as_ref())
+        .context("planning the full-tier provision")?;
+    apply::apply_provision(&plan, args, profile, existing, progress)
 }
 
 /// The steps common to both tiers: create the bucket, block public access, set

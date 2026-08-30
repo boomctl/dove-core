@@ -80,53 +80,63 @@ pub fn front_gate(
                 "json",
             ],
         )?;
-        if !out.status.success() {
-            bail!(
-                "get-distribution-config: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-        let etag = v["ETag"]
-            .as_str()
-            .ok_or_else(|| anyhow!("no ETag"))?
-            .to_string();
-        let mut cfg = v["DistributionConfig"].clone();
-        merge_request_behaviors(&mut cfg, &page_fn_arn);
+        if out.status.success() {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+            let etag = v["ETag"]
+                .as_str()
+                .ok_or_else(|| anyhow!("no ETag"))?
+                .to_string();
+            let mut cfg = v["DistributionConfig"].clone();
+            merge_request_behaviors(&mut cfg, &page_fn_arn);
 
-        let tmp = std::env::temp_dir().join(format!("dove-dist-{dist_id}.json"));
-        std::fs::write(&tmp, cfg.to_string())?;
-        let cfg_arg = format!("file://{}", tmp.display());
-        let out = aws(
-            profile,
-            &[
-                "cloudfront",
-                "update-distribution",
-                "--id",
-                dist_id,
-                "--distribution-config",
-                &cfg_arg,
-                "--if-match",
-                &etag,
-                "--output",
-                "json",
-            ],
-        );
-        let _ = std::fs::remove_file(&tmp);
-        let out = out?;
-        if !out.status.success() {
-            bail!(
-                "update-distribution: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+            let tmp = std::env::temp_dir().join(format!("dove-dist-{dist_id}.json"));
+            std::fs::write(&tmp, cfg.to_string())?;
+            let cfg_arg = format!("file://{}", tmp.display());
+            let update_out = aws(
+                profile,
+                &[
+                    "cloudfront",
+                    "update-distribution",
+                    "--id",
+                    dist_id,
+                    "--distribution-config",
+                    &cfg_arg,
+                    "--if-match",
+                    &etag,
+                    "--output",
+                    "json",
+                ],
             );
+            let _ = std::fs::remove_file(&tmp);
+            let update_out = update_out?;
+            if !update_out.status.success() {
+                bail!(
+                    "update-distribution: {}",
+                    String::from_utf8_lossy(&update_out.stderr).trim()
+                );
+            }
+
+            let domain = distribution_domain(profile, dist_id)?;
+            progress.done("cloudfront (reuse)");
+            return Ok(Front {
+                distribution_id: dist_id.to_string(),
+                domain,
+            });
         }
 
-        let domain = distribution_domain(profile, dist_id)?;
-        progress.done("cloudfront (reuse)");
-        return Ok(Front {
-            distribution_id: dist_id.to_string(),
-            domain,
-        });
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !is_no_such_distribution(&stderr) {
+            // A permissions, throttling, or network failure — must still
+            // error rather than be silently treated as "go create a new
+            // one".
+            bail!("get-distribution-config: {}", stderr.trim());
+        }
+        // The saved distribution id no longer resolves to a live distribution
+        // (deleted out-of-band since it was recorded). `plan_provision`
+        // already plans Create for exactly this case (see
+        // `derive_cloudfront_distribution_action` in `resolve.rs`); fall
+        // through to the same create path used when there was no saved id at
+        // all, rather than failing the apply.
     }
     // The page cache-key rewrite function must exist before the distribution
     // references it.
@@ -442,6 +452,16 @@ pub fn distribution_config(caller_ref: &str, origin_host: &str, page_fn_arn: &st
     .to_string()
 }
 
+/// Whether a `get-distribution-config` failure's stderr indicates the
+/// distribution genuinely doesn't exist (a saved `distribution_id` deleted
+/// out-of-band) — as opposed to a permissions, throttling, or network
+/// failure, which `front_gate` must still surface as an error rather than
+/// silently treat as "go create a new one". PURE — a plain string
+/// classification, unit-testable without live AWS.
+fn is_no_such_distribution(stderr: &str) -> bool {
+    stderr.contains("NoSuchDistribution")
+}
+
 fn aws(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
     let mut cmd = Command::new("aws");
     if let Some(p) = profile {
@@ -455,6 +475,32 @@ fn aws(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── NoSuchDistribution classification (front_gate's recreate fallback) ──
+
+    #[test]
+    fn classifies_no_such_distribution_error() {
+        assert!(is_no_such_distribution(
+            "An error occurred (NoSuchDistribution) when calling the \
+             GetDistributionConfig operation: The specified distribution does not exist."
+        ));
+    }
+
+    #[test]
+    fn does_not_classify_permissions_or_network_errors_as_missing() {
+        assert!(!is_no_such_distribution(
+            "An error occurred (AccessDenied) when calling the \
+             GetDistributionConfig operation: User is not authorized"
+        ));
+        assert!(!is_no_such_distribution(
+            "An error occurred (Throttling) when calling the \
+             GetDistributionConfig operation: Rate exceeded"
+        ));
+        assert!(!is_no_such_distribution(
+            "Could not connect to the endpoint URL"
+        ));
+        assert!(!is_no_such_distribution(""));
+    }
 
     #[test]
     fn distribution_config_fronts_the_api_gateway_origin() {
