@@ -27,10 +27,11 @@
 //!   explicitly opts in (see [`derive_bucket_disposition`]).
 //! - The **DynamoDB table** and the **gate secret** are retained together
 //!   whenever the table holds an un-expired (`expires_at > now`) share or
-//!   request row — deleting either would break an outstanding download/
-//!   upload link (see [`derive_table_disposition`], [`derive_secret_disposition`],
-//!   [`has_outstanding_items`]). There's no override for this one: unlike the
-//!   bucket, there's no way to "opt in" to breaking someone else's live link.
+//!   request row — they're kept so a future re-provision can resume those ids
+//!   against the same table + secret (see [`derive_table_disposition`],
+//!   [`derive_secret_disposition`], [`has_outstanding_items`]). There's no
+//!   override for this one: unlike the bucket, there's no way to "opt in" to
+//!   destroying someone else's live share/request record.
 //! - The **CloudFront distribution** — the account's one shared/live domain —
 //!   is only ever planned for deletion when `DestroyArgs::delete_distribution`
 //!   explicitly opts in.
@@ -547,9 +548,10 @@ fn derive_bucket_disposition(
 }
 
 /// PURE. The table is retained (never deleted) whenever it holds an
-/// un-expired share/request row — deleting it would break that row's
-/// download/upload link. No opt-in bypasses this: unlike the bucket, there's
-/// no way to "opt in" to breaking someone else's live link.
+/// un-expired share/request row — it's kept so a future re-provision can
+/// resume those ids against the same table. No opt-in bypasses this: unlike
+/// the bucket, there's no way to "opt in" to destroying someone else's live
+/// share/request record.
 fn derive_table_disposition(
     table: &str,
     exists: bool,
@@ -1220,6 +1222,10 @@ mod tests {
         assert!(action.is_none(), "must never delete a table with live rows");
         let note = retained.expect("a retention note explaining why");
         assert!(note.contains('t'));
+        // Lock the data-preservation framing: the note must NOT reintroduce the
+        // overstated "keeps the link live" wording (the gate Lambda/API serving
+        // that link is torn down in the same apply regardless).
+        assert!(note.contains("re-provision") && note.contains("resume"));
     }
 
     // ── secret disposition (mirrors the table's outstanding-items gate) ───
@@ -1242,7 +1248,9 @@ mod tests {
     fn secret_present_with_outstanding_items_is_retained_not_deleted() {
         let (action, retained) = derive_secret_disposition("/p", true, true);
         assert!(action.is_none());
-        assert!(retained.unwrap().contains("/p"));
+        let note = retained.expect("a retention note explaining why");
+        assert!(note.contains("/p"));
+        assert!(note.contains("re-provision") && note.contains("resume"));
     }
 
     // ── distribution disposition ──────────────────────────────────────────
