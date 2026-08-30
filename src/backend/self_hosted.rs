@@ -2299,7 +2299,13 @@ mod tests {
         for (label, declared_len) in [
             ("unknown", None),
             ("correct", Some(data.len() as u64)),
-            ("wrong-lie", Some(999_999)),
+            ("wrong-lie-too-big", Some(999_999)),
+            // The dangerous direction: a declared len SMALLER than reality. If a
+            // future regression ever bounded the copy by `len` (e.g.
+            // `reader.take(len)`), THIS is the case that would catch it — the
+            // "too-big" case can't, since a `.take(999_999)` on 58 bytes EOFs
+            // first and behaves like an unbounded copy.
+            ("wrong-lie-too-small", Some(5)),
         ] {
             let path = std::env::temp_dir().join(format!(
                 "dove-core-test-honest-progress-{label}-{}-{:?}.tmp",
