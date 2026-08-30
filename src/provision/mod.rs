@@ -27,6 +27,7 @@ pub mod cloudfront;
 pub mod destroy;
 pub mod domain;
 pub mod gate;
+pub(crate) mod io;
 pub mod plan;
 pub mod resolve;
 

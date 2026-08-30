@@ -3,20 +3,19 @@
 //! split"). Same two-layer shape as `resolve.rs`'s `plan_provision`:
 //!
 //! - **Read layer** (`read_*` functions): one AWS CLI call each, routed
-//!   through [`read_call`], which asserts (debug builds) every call it's
-//!   given is on [`READ_ONLY_CALLS`] — the same "no delete/put ever reaches
-//!   the plan path" guarantee `resolve.rs` gives `plan_provision`.
+//!   through [`io::read_call`], which asserts (debug builds) every call it's
+//!   given is on [`io::READ_ONLY_CALLS`] — the same "no delete/put ever
+//!   reaches the plan path" guarantee `resolve.rs` gives `plan_provision`.
 //! - **Decision layer** (`derive_*`/`has_outstanding_items` functions): pure
 //!   functions from parsed JSON (or a presence/outstanding signal) to a
 //!   `ResourceAction` or a retained-note. Unit-tested below with sample JSON
 //!   and plain bools — no live AWS.
 //!
-//! `resolve.rs`'s own `read_call`/`read_json_or_absent`/`read_iam_role`/…
-//! helpers are private to that module and Task 2's code is off-limits for
-//! this task, so this file carries its own copies of the same small
-//! read-layer helpers rather than reaching into `resolve.rs`. This is
-//! deliberate, documented duplication — see the Concerns section of this
-//! task's report — not an oversight.
+//! `resolve.rs`'s and this file's read layers shared, until CORE-004 pt6, two
+//! independently-maintained copies of the same small helpers (including two
+//! separate `READ_ONLY_CALLS` allowlists that had to be kept in sync by
+//! hand). They now share one canonical copy in `super::io`; only the helper
+//! unique to teardown (the outstanding-items scan) stays local to this file.
 //!
 //! ## The core safety rule: destroy defaults to retaining data
 //!
@@ -73,13 +72,12 @@
 //! `Create`/`Update`/`Reuse`) — the verb tags folded into the hash always
 //! differ, so the actual byte streams hashed never coincide.
 
-use super::apigw;
+use super::io;
 use super::plan::{fingerprint, DestroyPlan, ResourceAction, Tier, Verb};
 use crate::config::SelfHostedConfig;
 use crate::progress::Progress;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What to tear down and how far to go. `bucket`/`region` mirror
@@ -131,7 +129,7 @@ pub fn plan_destroy(
     let mut risks = Vec::new();
 
     // ── outstanding shares/requests — gates the table + secret below ─────
-    let table_exists = read_dynamo_table(profile, &table)?.is_some();
+    let table_exists = io::read_dynamo_table(profile, &table)?.is_some();
     let outstanding = if table_exists {
         has_outstanding_items(
             read_dynamo_scan_expires(profile, &table)?.as_ref(),
@@ -145,7 +143,7 @@ pub fn plan_destroy(
     if let Some(a) = delete_if_present(
         "lambda",
         format!("lambda://function/{gate_name}"),
-        read_lambda_function(profile, &gate_name)?.is_some(),
+        io::read_lambda_function(profile, &gate_name)?.is_some(),
         &format!("the gate Lambda {gate_name}"),
     ) {
         deletes.push(a);
@@ -153,14 +151,14 @@ pub fn plan_destroy(
     if let Some(a) = delete_if_present(
         "iam",
         format!("iam://role/{gate_name}"),
-        read_iam_role(profile, &gate_name)?.is_some(),
+        io::read_iam_role(profile, &gate_name)?.is_some(),
         &format!("the gate's execution role {gate_name}"),
     ) {
         deletes.push(a);
     }
 
     // ── API Gateway ────────────────────────────────────────────────────────
-    let api_id = read_apigw_api_id(profile, &gate_name)?;
+    let api_id = io::read_apigw_api_id(profile, &gate_name)?;
     if let Some(id) = &api_id {
         deletes.push(delete_action(
             "apigw",
@@ -173,7 +171,7 @@ pub fn plan_destroy(
     if let Some(a) = delete_if_present(
         "iam",
         format!("iam://role/{breaker_name}"),
-        read_iam_role(profile, &breaker_name)?.is_some(),
+        io::read_iam_role(profile, &breaker_name)?.is_some(),
         &format!("the breaker's kill-switch role {breaker_name}"),
     ) {
         deletes.push(a);
@@ -181,7 +179,7 @@ pub fn plan_destroy(
     if let Some(a) = delete_if_present(
         "lambda",
         format!("lambda://function/{breaker_name}"),
-        read_lambda_function(profile, &breaker_name)?.is_some(),
+        io::read_lambda_function(profile, &breaker_name)?.is_some(),
         &format!("the breaker's kill-switch Lambda {breaker_name}"),
     ) {
         deletes.push(a);
@@ -189,7 +187,7 @@ pub fn plan_destroy(
     if let Some(a) = delete_if_present(
         "sns",
         format!("sns://topic/{topic_name}"),
-        read_sns_topic(profile, &topic_arn)?,
+        io::read_sns_topic(profile, &topic_arn)?,
         "the breaker's flood topic",
     ) {
         deletes.push(a);
@@ -197,7 +195,7 @@ pub fn plan_destroy(
     if let Some(a) = delete_if_present(
         "cloudwatch",
         format!("cloudwatch://alarm/{topic_name}"),
-        read_cloudwatch_alarm(profile, &topic_name)?.is_some(),
+        io::read_cloudwatch_alarm(profile, &topic_name)?.is_some(),
         &format!("the breaker's flood alarm on {gate_name}"),
     ) {
         deletes.push(a);
@@ -207,7 +205,7 @@ pub fn plan_destroy(
     if let Some(a) = delete_if_present(
         "iam",
         format!("iam://user/{bucket}"),
-        read_iam_user(profile, &bucket)?,
+        io::read_iam_user(profile, &bucket)?,
         &format!("the scoped IAM user {bucket} (and its access keys)"),
     ) {
         deletes.push(a);
@@ -224,7 +222,7 @@ pub fn plan_destroy(
     }
 
     // ── gate secret (same outstanding-items gate as the table) ───────────
-    let secret_exists = read_ssm_parameter(profile, &secret_param)?;
+    let secret_exists = io::read_ssm_parameter(profile, &secret_param)?;
     let (secret_action, secret_retained) =
         derive_secret_disposition(&secret_param, secret_exists, outstanding);
     if let Some(a) = secret_action {
@@ -235,8 +233,8 @@ pub fn plan_destroy(
     }
 
     // ── S3 bucket (safe-by-default retention of user data) ────────────────
-    let bucket_exists = read_head_bucket(profile, &bucket)?;
-    let has_objects = bucket_exists && read_bucket_has_objects(profile, &bucket)?;
+    let bucket_exists = io::read_head_bucket(profile, &bucket)?;
+    let has_objects = bucket_exists && io::read_bucket_has_objects(profile, &bucket, true)?;
     let (bucket_action, bucket_retained) =
         derive_bucket_disposition(&bucket, bucket_exists, has_objects, args.delete_bucket);
     if let Some(a) = bucket_action {
@@ -254,7 +252,7 @@ pub fn plan_destroy(
     // ── CloudFront distribution (flag-gated; the shared/live domain) ─────
     let existing_dist_id = existing.and_then(|c| c.distribution_id.clone());
     let dist_config = match &existing_dist_id {
-        Some(id) => read_cloudfront_distribution_config(profile, id)?,
+        Some(id) => io::read_cloudfront_distribution_config(profile, id)?,
         None => None,
     };
     let domain_hint = existing.and_then(|c| c.gate_url.clone());
@@ -349,7 +347,7 @@ pub fn apply_destroy(
     //    call's own drift-checked re-resolve — the single source of truth
     //    for "is it safe to delete this" is these two pure functions, called
     //    the same way on both sides.
-    let table_exists = read_dynamo_table(profile, &table)?.is_some();
+    let table_exists = io::read_dynamo_table(profile, &table)?.is_some();
     let outstanding = if table_exists {
         has_outstanding_items(
             read_dynamo_scan_expires(profile, &table)?.as_ref(),
@@ -361,15 +359,15 @@ pub fn apply_destroy(
     if let (Some(_), None) = derive_table_disposition(&table, table_exists, outstanding) {
         delete_dynamo_table(profile, &table, progress)?;
     }
-    let secret_exists = read_ssm_parameter(profile, &secret_param)?;
+    let secret_exists = io::read_ssm_parameter(profile, &secret_param)?;
     if let (Some(_), None) = derive_secret_disposition(&secret_param, secret_exists, outstanding) {
         delete_ssm_parameter(profile, &secret_param, progress)?;
     }
 
     // 5. The bucket — only when it's safe (empty) or the caller explicitly
     //    opted into deleting its contents too.
-    let bucket_exists = read_head_bucket(profile, &bucket)?;
-    let has_objects = bucket_exists && read_bucket_has_objects(profile, &bucket)?;
+    let bucket_exists = io::read_head_bucket(profile, &bucket)?;
+    let has_objects = bucket_exists && io::read_bucket_has_objects(profile, &bucket, true)?;
     if let (Some(_), None) =
         derive_bucket_disposition(&bucket, bucket_exists, has_objects, args.delete_bucket)
     {
@@ -430,162 +428,22 @@ fn check_no_drift(confirmed: &DestroyPlan, fresh: &DestroyPlan) -> Result<()> {
     Ok(())
 }
 
-// ── the read-only AWS call surface (plan_destroy's read layer) ──────────────
-
-/// Every (service, verb) pair `plan_destroy` (transitively) issues via
-/// [`read_call`]. Mirrors `resolve.rs`'s `READ_ONLY_CALLS` in spirit — same
-/// "asserted at the call site, and asserted-read-only in a test" discipline —
-/// but is its own table: `resolve.rs` is Task 2's file and off-limits here.
-const READ_ONLY_CALLS: &[(&str, &str)] = &[
-    ("s3api", "head-bucket"),
-    ("s3api", "list-objects-v2"),
-    ("iam", "get-user"),
-    ("iam", "get-role"),
-    ("dynamodb", "describe-table"),
-    ("dynamodb", "scan"),
-    ("ssm", "get-parameter"),
-    ("lambda", "get-function"),
-    ("apigatewayv2", "get-apis"),
-    ("cloudfront", "get-distribution-config"),
-    ("sns", "get-topic-attributes"),
-    ("cloudwatch", "describe-alarms"),
-];
-
-/// Run an AWS CLI call, but only after checking it's on the read-only
-/// allowlist above. `sts get-caller-identity` (via `super::caller_identity`)
-/// is the one exception, same as `resolve.rs`.
-fn read_call(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
-    let service = args.first().copied().unwrap_or("");
-    let verb = args.get(1).copied().unwrap_or("");
-    debug_assert!(
-        READ_ONLY_CALLS
-            .iter()
-            .any(|(s, v)| *s == service && *v == verb),
-        "plan_destroy attempted a call outside the read-only allowlist: {service} {verb} — \
-         only the get-/describe-/list-/head-/scan verbs enumerated in READ_ONLY_CALLS may be \
-         issued from the read-only teardown resolver"
-    );
-    aws(profile, args)
-}
-
-/// Run a read-only call expected to return JSON. `Ok(None)` when the
-/// resource doesn't exist (stderr matches one of `absent_markers`); `Err` on
-/// any other failure, so planning fails closed rather than silently
-/// reporting "nothing to delete" for a resource it merely couldn't read.
-fn read_json_or_absent(
-    profile: Option<&str>,
-    args: &[&str],
-    absent_markers: &[&str],
-) -> Result<Option<Value>> {
-    let out = read_call(profile, args)?;
-    if out.status.success() {
-        let v: Value = serde_json::from_slice(&out.stdout)
-            .with_context(|| format!("parsing aws {} output", args.join(" ")))?;
-        return Ok(Some(v));
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if absent_markers.iter().any(|m| stderr.contains(m)) {
-        return Ok(None);
-    }
-    bail!("aws {} failed: {}", args.join(" "), stderr.trim())
-}
-
-fn read_head_bucket(profile: Option<&str>, bucket: &str) -> Result<bool> {
-    let out = read_call(
-        profile,
-        &[
-            "s3api",
-            "head-bucket",
-            "--bucket",
-            bucket,
-            "--output",
-            "json",
-        ],
-    )?;
-    if out.status.success() {
-        return Ok(true);
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("404") || stderr.contains("Not Found") || stderr.contains("NoSuchBucket") {
-        return Ok(false);
-    }
-    bail!("aws s3api head-bucket failed: {}", stderr.trim())
-}
-
-/// Whether the bucket holds any objects — informational for `retained`, and
-/// the safety signal `derive_bucket_disposition` gates a delete on. Unlike
-/// `resolve.rs`'s read-only informational variant, a listing failure here
-/// must NOT be silently treated as "empty" (that would let an unreadable,
-/// possibly-non-empty bucket slip past the retention check) — it's a real
-/// planning error instead.
-fn read_bucket_has_objects(profile: Option<&str>, bucket: &str) -> Result<bool> {
-    let out = read_call(
-        profile,
-        &[
-            "s3api",
-            "list-objects-v2",
-            "--bucket",
-            bucket,
-            "--max-items",
-            "1",
-            "--output",
-            "json",
-        ],
-    )?;
-    if !out.status.success() {
-        bail!(
-            "aws s3api list-objects-v2 failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).context("parsing list-objects-v2 output")?;
-    Ok(v.get("Contents")
-        .and_then(|c| c.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false))
-}
-
-fn read_iam_user(profile: Option<&str>, user: &str) -> Result<bool> {
-    let v = read_json_or_absent(
-        profile,
-        &["iam", "get-user", "--user-name", user, "--output", "json"],
-        &["NoSuchEntity"],
-    )?;
-    Ok(v.is_some())
-}
-
-fn read_iam_role(profile: Option<&str>, role: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
-        profile,
-        &["iam", "get-role", "--role-name", role, "--output", "json"],
-        &["NoSuchEntity"],
-    )
-}
-
-fn read_dynamo_table(profile: Option<&str>, table: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
-        profile,
-        &[
-            "dynamodb",
-            "describe-table",
-            "--table-name",
-            table,
-            "--output",
-            "json",
-        ],
-        &["ResourceNotFoundException"],
-    )
-}
+// ── the read-only AWS call surface (helper unique to teardown) ─────────────
+//
+// `plan_destroy`'s shared read primitives (`aws`, `read_call`,
+// `read_json_or_absent`, `READ_ONLY_CALLS`, and the `read_*` helpers also
+// used by `resolve::plan_provision`) now live in `super::io` (CORE-004 pt6)
+// — only the outstanding-items scan, unique to teardown, stays here.
 
 /// Scan the table's `expires_at` attribute only (no need to read `id`,
 /// `s3_key`, `meta`, …, just to answer "is anything still live") —
 /// `has_outstanding_items` below is this read's pure decision half. The AWS
 /// CLI auto-paginates `dynamodb scan` (it merges `Items` across pages),
-/// which is the same simplification `resolve.rs` makes for
-/// `read_bucket_has_objects` — correct, but a full-table scan on every plan
-/// for a very large table is a real cost worth knowing about.
+/// which is the same simplification `io::read_bucket_has_objects` makes for
+/// its object listing — correct, but a full-table scan on every plan for a
+/// very large table is a real cost worth knowing about.
 fn read_dynamo_scan_expires(profile: Option<&str>, table: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
+    io::read_json_or_absent(
         profile,
         &[
             "dynamodb",
@@ -599,107 +457,6 @@ fn read_dynamo_scan_expires(profile: Option<&str>, table: &str) -> Result<Option
         ],
         &["ResourceNotFoundException"],
     )
-}
-
-fn read_ssm_parameter(profile: Option<&str>, name: &str) -> Result<bool> {
-    let v = read_json_or_absent(
-        profile,
-        &["ssm", "get-parameter", "--name", name, "--output", "json"],
-        &["ParameterNotFound"],
-    )?;
-    Ok(v.is_some())
-}
-
-fn read_lambda_function(profile: Option<&str>, name: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
-        profile,
-        &[
-            "lambda",
-            "get-function",
-            "--function-name",
-            name,
-            "--output",
-            "json",
-        ],
-        &["ResourceNotFoundException"],
-    )
-}
-
-fn read_apigw_api_id(profile: Option<&str>, name: &str) -> Result<Option<String>> {
-    let out = read_call(profile, &["apigatewayv2", "get-apis", "--output", "json"])?;
-    if !out.status.success() {
-        bail!(
-            "aws apigatewayv2 get-apis failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(apigw::api_id_by_name(&out.stdout, name))
-}
-
-fn read_cloudfront_distribution_config(profile: Option<&str>, id: &str) -> Result<Option<Value>> {
-    let v = read_json_or_absent(
-        profile,
-        &[
-            "cloudfront",
-            "get-distribution-config",
-            "--id",
-            id,
-            "--output",
-            "json",
-        ],
-        &["NoSuchDistribution"],
-    )?;
-    Ok(v.and_then(|j| j.get("DistributionConfig").cloned()))
-}
-
-fn read_sns_topic(profile: Option<&str>, arn: &str) -> Result<bool> {
-    let v = read_json_or_absent(
-        profile,
-        &[
-            "sns",
-            "get-topic-attributes",
-            "--topic-arn",
-            arn,
-            "--output",
-            "json",
-        ],
-        &["NotFound"],
-    )?;
-    Ok(v.is_some())
-}
-
-fn read_cloudwatch_alarm(profile: Option<&str>, name: &str) -> Result<Option<Value>> {
-    let out = read_call(
-        profile,
-        &[
-            "cloudwatch",
-            "describe-alarms",
-            "--alarm-names",
-            name,
-            "--output",
-            "json",
-        ],
-    )?;
-    if !out.status.success() {
-        bail!(
-            "aws cloudwatch describe-alarms failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).context("parsing describe-alarms output")?;
-    Ok(v.get("MetricAlarms")
-        .and_then(|a| a.as_array())
-        .and_then(|arr| arr.first().cloned()))
-}
-
-fn aws(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
-    let mut cmd = Command::new("aws");
-    if let Some(p) = profile {
-        cmd.args(["--profile", p]);
-    }
-    cmd.args(args)
-        .output()
-        .with_context(|| format!("running aws {}", args.join(" ")))
 }
 
 // ── the pure decision layer ───────────────────────────────────────────────
@@ -931,7 +688,7 @@ fn is_no_such_distribution(stderr: &str) -> bool {
 }
 
 fn aws_ok(profile: Option<&str>, args: &[&str], tolerate: &[&str]) -> Result<()> {
-    let out = aws(profile, args)?;
+    let out = io::aws(profile, args)?;
     if out.status.success() {
         return Ok(());
     }
@@ -946,7 +703,7 @@ fn delete_apigw_by_name(profile: Option<&str>, name: &str, progress: &dyn Progre
     let label = "deleting API Gateway";
     progress.step(label);
     let result = (|| -> Result<()> {
-        if let Some(id) = read_apigw_api_id(profile, name)? {
+        if let Some(id) = io::read_apigw_api_id(profile, name)? {
             aws_ok(
                 profile,
                 &["apigatewayv2", "delete-api", "--api-id", &id],
@@ -1053,7 +810,7 @@ fn delete_sns_topic(profile: Option<&str>, arn: &str, progress: &dyn Progress) -
 }
 
 fn list_access_key_ids(profile: Option<&str>, user: &str) -> Result<Vec<String>> {
-    let out = aws(
+    let out = io::aws(
         profile,
         &[
             "iam",
@@ -1198,7 +955,7 @@ fn disable_and_delete_distribution(
     let disable_label = "disabling CloudFront distribution";
     progress.step(disable_label);
     let already_gone = (|| -> Result<bool> {
-        let out = aws(
+        let out = io::aws(
             profile,
             &[
                 "cloudfront",
@@ -1231,7 +988,7 @@ fn disable_and_delete_distribution(
             let tmp = std::env::temp_dir().join(format!("dove-destroy-dist-{id}.json"));
             std::fs::write(&tmp, cfg.to_string())?;
             let cfg_arg = format!("file://{}", tmp.display());
-            let update = aws(
+            let update = io::aws(
                 profile,
                 &[
                     "cloudfront",
@@ -1271,7 +1028,7 @@ fn disable_and_delete_distribution(
     // Best-effort: if the distribution vanishes mid-wait (deleted
     // out-of-band), the delete step below still succeeds idempotently on
     // NoSuchDistribution, so a wait failure here isn't itself fatal.
-    let _ = aws(
+    let _ = io::aws(
         profile,
         &["cloudfront", "wait", "distribution-deployed", "--id", id],
     );
@@ -1280,7 +1037,7 @@ fn disable_and_delete_distribution(
     let delete_label = "deleting CloudFront distribution";
     progress.step(delete_label);
     let result = (|| -> Result<()> {
-        let out = aws(
+        let out = io::aws(
             profile,
             &[
                 "cloudfront",
@@ -1328,24 +1085,16 @@ fn disable_and_delete_distribution(
 
 #[cfg(test)]
 mod tests {
+    use super::super::apigw;
     use super::*;
     use serde_json::json;
 
-    // ── the read-only allowlist itself ────────────────────────────────────
-
-    #[test]
-    fn read_layer_only_issues_read_only_verbs() {
-        for (service, verb) in READ_ONLY_CALLS {
-            assert!(
-                verb.starts_with("get-")
-                    || verb.starts_with("describe-")
-                    || verb.starts_with("list-")
-                    || verb.starts_with("head-")
-                    || *verb == "scan",
-                "{service} {verb} is not a read-only verb"
-            );
-        }
-    }
+    // The read-only allowlist itself is now consolidated at
+    // `super::io::READ_ONLY_CALLS`, with its own guard test in `io.rs`
+    // (CORE-004 pt6) — nothing to duplicate here. The distinct "no
+    // account-wide enumeration verb" assertion below still lives here since
+    // it's a teardown-specific safety property, not a duplicate of that
+    // guard test.
 
     // ── delete_if_present ──────────────────────────────────────────────────
 
@@ -1701,12 +1450,12 @@ mod tests {
     //    always hand back a delete `id` that is the exact resource name
     //    passed in, never a generic/wildcard one, and two different
     //    deployments' names never collide; and
-    // 2. `READ_ONLY_CALLS`, the read surface `plan_destroy` is restricted to,
-    //    contains no "list every X in the account, then find mine" call for
-    //    any resource that supports a scoped lookup — the one resource that
-    //    doesn't (API Gateway v2 has no get-API-by-name) is the sole
-    //    documented exception, and its name-filter is itself exact-match
-    //    tested below.
+    // 2. `io::READ_ONLY_CALLS` — the shared read surface `plan_destroy` (and
+    //    `plan_provision`) are restricted to — contains no "list every X in
+    //    the account, then find mine" call for any resource that supports a
+    //    scoped lookup — the one resource that doesn't (API Gateway v2 has no
+    //    get-API-by-name) is the sole documented exception, and its
+    //    name-filter is itself exact-match tested below.
 
     #[test]
     fn bucket_delete_id_is_the_exact_bucket_uri_not_a_wildcard() {
@@ -1875,7 +1624,7 @@ mod tests {
         ];
         for pair in FORBIDDEN {
             assert!(
-                !READ_ONLY_CALLS.contains(pair),
+                !io::READ_ONLY_CALLS.contains(pair),
                 "{pair:?} would require listing every resource of that type in the account and \
                  filtering — exactly the enumerate-then-delete pattern teardown must never use"
             );

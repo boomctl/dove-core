@@ -2,8 +2,9 @@
 //! see `CORE-004-design.md`, "Plan / apply split"). It answers "what would
 //! `provision_simple`/`provision_full` do to *this* account right now?" without
 //! mutating anything: every AWS call it issues is a `get-*`/`describe-*`/
-//! `list-*`/`head-*` — see `READ_ONLY_CALLS` below, which every call in this
-//! file is checked against at runtime (`read_call`'s `debug_assert!`).
+//! `list-*`/`head-*` — see `super::io::READ_ONLY_CALLS`, which every call in
+//! this file is checked against at runtime (`io::read_call`'s
+//! `debug_assert!`).
 //!
 //! Two layers, kept deliberately separate so the interesting part is testable
 //! without live AWS (acceptance #1: "planning performs no mutating AWS
@@ -13,7 +14,10 @@
 //!   "not found" error code) or `Err` for anything else — a permissions or
 //!   network failure surfaces as a planning error rather than silently
 //!   reporting "Create" for a resource we merely couldn't read. Integration
-//!   only; not unit-tested here.
+//!   only; not unit-tested here. The helpers this file shares with
+//!   `destroy.rs`'s read layer (CORE-004 pt6) live in `super::io`; only the
+//!   helpers unique to provisioning (CORS/lifecycle/policy reads, the API
+//!   Gateway stage, the CloudFront function) stay local to this file.
 //! - **Decision layer** (`derive_*` functions): pure functions from parsed
 //!   JSON (or an absence signal) to a `ResourceAction` — Create when absent,
 //!   Update when present but not matching the config `provision_full` would
@@ -46,11 +50,10 @@
 //!   contents regardless of what `retained` says.
 
 use super::plan::{fingerprint, ProvisionPlan, ResourceAction, Tier, Verb};
-use super::{apigw, breaker, gate, ProvisionArgs};
+use super::{breaker, gate, io, ProvisionArgs};
 use crate::config::SelfHostedConfig;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::process::Command;
 
 /// Resolve, with **no mutating AWS calls**, what `apply_provision` would do to
 /// the caller's account right now: the resolved account/region/bucket, one
@@ -79,7 +82,7 @@ pub fn plan_provision(
     let mut risks = Vec::new();
 
     // ── S3: bucket, public-access block, lifecycle (both tiers) ──────────
-    let bucket_exists = read_head_bucket(profile, &bucket)?;
+    let bucket_exists = io::read_head_bucket(profile, &bucket)?;
     actions.push(derive_bucket_action(&bucket, bucket_exists));
 
     let pab = read_public_access_block(profile, &bucket)?;
@@ -93,7 +96,7 @@ pub fn plan_provision(
     ));
 
     // ── IAM: the scoped signing user + its policy (both tiers) ───────────
-    let user_exists = read_iam_user(profile, &bucket)?;
+    let user_exists = io::read_iam_user(profile, &bucket)?;
     actions.push(derive_iam_user_action(&bucket, user_exists));
 
     // The table name is deterministic (same as the bucket) whether or not
@@ -119,7 +122,7 @@ pub fn plan_provision(
         actions.push(derive_cors_action(&bucket, cors.as_ref()));
 
         // ── DynamoDB: the share-policy table + its TTL ───────────────────
-        let describe_table = read_dynamo_table(profile, &table)?;
+        let describe_table = io::read_dynamo_table(profile, &table)?;
         let ttl = if describe_table.is_some() {
             read_dynamo_ttl(profile, &table)?
         } else {
@@ -136,7 +139,7 @@ pub fn plan_provision(
         let secret_param = format!("/dove/{bucket}/gate-secret");
 
         // ── IAM: the gate's execution role + its policy ──────────────────
-        let gate_role = read_iam_role(profile, &gate_name)?;
+        let gate_role = io::read_iam_role(profile, &gate_name)?;
         actions.push(create_or_reuse(
             "iam",
             format!("iam://role/{gate_name}"),
@@ -155,7 +158,7 @@ pub fn plan_provision(
         )?);
 
         // ── SSM: the gate's HMAC secret ───────────────────────────────────
-        let secret_exists = read_ssm_parameter(profile, &secret_param)?;
+        let secret_exists = io::read_ssm_parameter(profile, &secret_param)?;
         actions.push(derive_ssm_param_action(&secret_param, secret_exists));
         if secret_exists {
             retained.push(format!(
@@ -164,7 +167,7 @@ pub fn plan_provision(
         }
 
         // ── Lambda: the gate function ─────────────────────────────────────
-        let gate_fn = read_lambda_function(profile, &gate_name)?;
+        let gate_fn = io::read_lambda_function(profile, &gate_name)?;
         actions.push(derive_lambda_action(
             &gate_name,
             gate_fn.as_ref(),
@@ -178,7 +181,7 @@ pub fn plan_provision(
         ));
 
         // ── API Gateway: the HTTP API + throttle in front of the Lambda ──
-        let api_id = read_apigw_api_id(profile, &gate_name)?;
+        let api_id = io::read_apigw_api_id(profile, &gate_name)?;
         let stage = match &api_id {
             Some(id) => read_apigw_stage(profile, id)?,
             None => None,
@@ -200,7 +203,7 @@ pub fn plan_provision(
 
         let existing_dist_id = existing.and_then(|c| c.distribution_id.clone());
         let dist_config = match &existing_dist_id {
-            Some(id) => read_cloudfront_distribution_config(profile, id)?,
+            Some(id) => io::read_cloudfront_distribution_config(profile, id)?,
             None => None,
         };
         let domain_hint = existing.and_then(|c| c.gate_url.clone());
@@ -219,7 +222,7 @@ pub fn plan_provision(
         let topic_name = format!("dove-gate-flood-{account}");
         let topic_arn = format!("arn:aws:sns:{region}:{account}:{topic_name}");
 
-        let breaker_role = read_iam_role(profile, &breaker_name)?;
+        let breaker_role = io::read_iam_role(profile, &breaker_name)?;
         actions.push(create_or_reuse(
             "iam",
             format!("iam://role/{breaker_name}"),
@@ -238,7 +241,7 @@ pub fn plan_provision(
             "the breaker role's dove-breaker policy",
         )?);
 
-        let breaker_fn = read_lambda_function(profile, &breaker_name)?;
+        let breaker_fn = io::read_lambda_function(profile, &breaker_name)?;
         actions.push(derive_lambda_action(
             &breaker_name,
             breaker_fn.as_ref(),
@@ -247,7 +250,7 @@ pub fn plan_provision(
             &[("GATE_FUNCTION", gate_name.as_str())],
         ));
 
-        let topic_exists = read_sns_topic(profile, &topic_arn)?;
+        let topic_exists = io::read_sns_topic(profile, &topic_arn)?;
         actions.push(create_or_reuse(
             "sns",
             format!("sns://topic/{topic_name}"),
@@ -255,7 +258,7 @@ pub fn plan_provision(
             "the breaker's flood topic",
         ));
 
-        let alarm = read_cloudwatch_alarm(profile, &topic_name)?;
+        let alarm = io::read_cloudwatch_alarm(profile, &topic_name)?;
         actions.push(derive_cloudwatch_alarm_action(
             &topic_name,
             alarm.as_ref(),
@@ -266,7 +269,7 @@ pub fn plan_provision(
 
     // Non-empty bucket contents are informational only (apply never touches
     // them); only worth the extra call once we know the bucket exists.
-    if bucket_exists && read_bucket_has_objects(profile, &bucket)? {
+    if bucket_exists && io::read_bucket_has_objects(profile, &bucket, false)? {
         retained.push(format!("existing objects in s3://{bucket} (left as-is)"));
     }
 
@@ -286,102 +289,15 @@ pub fn plan_provision(
     })
 }
 
-// ── the read-only AWS call surface ───────────────────────────────────────
+// ── the read-only AWS call surface (helpers unique to provisioning) ────────
 //
-// Every entry `plan_provision` (transitively) issues. `read_call` asserts
-// (debug builds) that every call it's given matches one of these
-// (service, verb) pairs, and `read_layer_only_issues_read_only_verbs` below
-// asserts every verb in this table is itself get-/describe-/list-/head- —
-// together, a call added here that isn't actually read-only fails both the
-// assertion at the call site and this table's own test.
-const READ_ONLY_CALLS: &[(&str, &str)] = &[
-    ("s3api", "head-bucket"),
-    ("s3api", "get-public-access-block"),
-    ("s3api", "get-bucket-lifecycle-configuration"),
-    ("s3api", "get-bucket-cors"),
-    ("s3api", "list-objects-v2"),
-    ("iam", "get-user"),
-    ("iam", "get-user-policy"),
-    ("iam", "get-role"),
-    ("iam", "get-role-policy"),
-    ("dynamodb", "describe-table"),
-    ("dynamodb", "describe-time-to-live"),
-    ("ssm", "get-parameter"),
-    ("lambda", "get-function"),
-    ("apigatewayv2", "get-apis"),
-    ("apigatewayv2", "get-stage"),
-    ("cloudfront", "describe-function"),
-    ("cloudfront", "get-distribution-config"),
-    ("sns", "get-topic-attributes"),
-    ("cloudwatch", "describe-alarms"),
-];
-
-/// Run an AWS CLI call, but only after checking it's on the read-only
-/// allowlist above. `sts get-caller-identity` (via `super::caller_identity`)
-/// is the one exception — it's an existing, already-audited read-only helper
-/// reused as-is rather than re-routed through this gate.
-fn read_call(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
-    let service = args.first().copied().unwrap_or("");
-    let verb = args.get(1).copied().unwrap_or("");
-    debug_assert!(
-        READ_ONLY_CALLS
-            .iter()
-            .any(|(s, v)| *s == service && *v == verb),
-        "plan_provision attempted a call outside the read-only allowlist: {service} {verb} — \
-         only the get-/describe-/list-/head- verbs enumerated in READ_ONLY_CALLS may be issued \
-         from the read-only resolver"
-    );
-    aws(profile, args)
-}
-
-/// Run a read-only call expected to return JSON. `Ok(None)` when the resource
-/// doesn't exist (stderr matches one of `absent_markers`); `Err` on any other
-/// failure (permissions, network, …) so planning fails closed rather than
-/// silently reporting "Create" for a resource it merely couldn't read.
-fn read_json_or_absent(
-    profile: Option<&str>,
-    args: &[&str],
-    absent_markers: &[&str],
-) -> Result<Option<Value>> {
-    let out = read_call(profile, args)?;
-    if out.status.success() {
-        let v: Value = serde_json::from_slice(&out.stdout)
-            .with_context(|| format!("parsing aws {} output", args.join(" ")))?;
-        return Ok(Some(v));
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if absent_markers.iter().any(|m| stderr.contains(m)) {
-        return Ok(None);
-    }
-    bail!("aws {} failed: {}", args.join(" "), stderr.trim())
-}
-
-fn read_head_bucket(profile: Option<&str>, bucket: &str) -> Result<bool> {
-    let out = read_call(
-        profile,
-        &[
-            "s3api",
-            "head-bucket",
-            "--bucket",
-            bucket,
-            "--output",
-            "json",
-        ],
-    )?;
-    if out.status.success() {
-        return Ok(true);
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("404") || stderr.contains("Not Found") || stderr.contains("NoSuchBucket") {
-        return Ok(false);
-    }
-    // Anything else (403 on a bucket owned by someone else, network failure,
-    // …) is a real error — planning must not guess "Create" here.
-    bail!("aws s3api head-bucket failed: {}", stderr.trim())
-}
+// `plan_provision`'s shared read primitives (`aws`, `read_call`,
+// `read_json_or_absent`, `READ_ONLY_CALLS`, and the `read_*` helpers also
+// used by `destroy::plan_destroy`) now live in `super::io` (CORE-004 pt6) —
+// only the helpers unique to this resolver stay here.
 
 fn read_public_access_block(profile: Option<&str>, bucket: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
+    io::read_json_or_absent(
         profile,
         &[
             "s3api",
@@ -396,7 +312,7 @@ fn read_public_access_block(profile: Option<&str>, bucket: &str) -> Result<Optio
 }
 
 fn read_bucket_lifecycle(profile: Option<&str>, bucket: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
+    io::read_json_or_absent(
         profile,
         &[
             "s3api",
@@ -411,7 +327,7 @@ fn read_bucket_lifecycle(profile: Option<&str>, bucket: &str) -> Result<Option<V
 }
 
 fn read_bucket_cors(profile: Option<&str>, bucket: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
+    io::read_json_or_absent(
         profile,
         &[
             "s3api",
@@ -425,44 +341,8 @@ fn read_bucket_cors(profile: Option<&str>, bucket: &str) -> Result<Option<Value>
     )
 }
 
-/// Whether the bucket already holds any objects — informational only (see the
-/// module doc's "known simplifications"): a listing failure is treated as
-/// "no objects", never as a hard planning error.
-fn read_bucket_has_objects(profile: Option<&str>, bucket: &str) -> Result<bool> {
-    let out = read_call(
-        profile,
-        &[
-            "s3api",
-            "list-objects-v2",
-            "--bucket",
-            bucket,
-            "--max-items",
-            "1",
-            "--output",
-            "json",
-        ],
-    )?;
-    if !out.status.success() {
-        return Ok(false);
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    Ok(v.get("Contents")
-        .and_then(|c| c.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false))
-}
-
-fn read_iam_user(profile: Option<&str>, user: &str) -> Result<bool> {
-    let v = read_json_or_absent(
-        profile,
-        &["iam", "get-user", "--user-name", user, "--output", "json"],
-        &["NoSuchEntity"],
-    )?;
-    Ok(v.is_some())
-}
-
 fn read_iam_user_policy(profile: Option<&str>, user: &str, policy: &str) -> Result<Option<Value>> {
-    let v = read_json_or_absent(
+    let v = io::read_json_or_absent(
         profile,
         &[
             "iam",
@@ -479,16 +359,8 @@ fn read_iam_user_policy(profile: Option<&str>, user: &str, policy: &str) -> Resu
     Ok(v.and_then(|j| j.get("PolicyDocument").cloned()))
 }
 
-fn read_iam_role(profile: Option<&str>, role: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
-        profile,
-        &["iam", "get-role", "--role-name", role, "--output", "json"],
-        &["NoSuchEntity"],
-    )
-}
-
 fn read_iam_role_policy(profile: Option<&str>, role: &str, policy: &str) -> Result<Option<Value>> {
-    let v = read_json_or_absent(
+    let v = io::read_json_or_absent(
         profile,
         &[
             "iam",
@@ -505,23 +377,8 @@ fn read_iam_role_policy(profile: Option<&str>, role: &str, policy: &str) -> Resu
     Ok(v.and_then(|j| j.get("PolicyDocument").cloned()))
 }
 
-fn read_dynamo_table(profile: Option<&str>, table: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
-        profile,
-        &[
-            "dynamodb",
-            "describe-table",
-            "--table-name",
-            table,
-            "--output",
-            "json",
-        ],
-        &["ResourceNotFoundException"],
-    )
-}
-
 fn read_dynamo_ttl(profile: Option<&str>, table: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
+    io::read_json_or_absent(
         profile,
         &[
             "dynamodb",
@@ -535,45 +392,8 @@ fn read_dynamo_ttl(profile: Option<&str>, table: &str) -> Result<Option<Value>> 
     )
 }
 
-fn read_ssm_parameter(profile: Option<&str>, name: &str) -> Result<bool> {
-    // Deliberately no `--with-decryption` — existence is all planning needs,
-    // and skipping it means planning never requires `kms:Decrypt`.
-    let v = read_json_or_absent(
-        profile,
-        &["ssm", "get-parameter", "--name", name, "--output", "json"],
-        &["ParameterNotFound"],
-    )?;
-    Ok(v.is_some())
-}
-
-fn read_lambda_function(profile: Option<&str>, name: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
-        profile,
-        &[
-            "lambda",
-            "get-function",
-            "--function-name",
-            name,
-            "--output",
-            "json",
-        ],
-        &["ResourceNotFoundException"],
-    )
-}
-
-fn read_apigw_api_id(profile: Option<&str>, name: &str) -> Result<Option<String>> {
-    let out = read_call(profile, &["apigatewayv2", "get-apis", "--output", "json"])?;
-    if !out.status.success() {
-        bail!(
-            "aws apigatewayv2 get-apis failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(apigw::api_id_by_name(&out.stdout, name))
-}
-
 fn read_apigw_stage(profile: Option<&str>, api_id: &str) -> Result<Option<Value>> {
-    read_json_or_absent(
+    io::read_json_or_absent(
         profile,
         &[
             "apigatewayv2",
@@ -590,7 +410,7 @@ fn read_apigw_stage(profile: Option<&str>, api_id: &str) -> Result<Option<Value>
 }
 
 fn read_cloudfront_function(profile: Option<&str>, name: &str) -> Result<bool> {
-    let v = read_json_or_absent(
+    let v = io::read_json_or_absent(
         profile,
         &[
             "cloudfront",
@@ -603,72 +423,6 @@ fn read_cloudfront_function(profile: Option<&str>, name: &str) -> Result<bool> {
         &["NoSuchFunctionExists", "FunctionNotFound"],
     )?;
     Ok(v.is_some())
-}
-
-fn read_cloudfront_distribution_config(profile: Option<&str>, id: &str) -> Result<Option<Value>> {
-    let v = read_json_or_absent(
-        profile,
-        &[
-            "cloudfront",
-            "get-distribution-config",
-            "--id",
-            id,
-            "--output",
-            "json",
-        ],
-        &["NoSuchDistribution"],
-    )?;
-    Ok(v.and_then(|j| j.get("DistributionConfig").cloned()))
-}
-
-fn read_sns_topic(profile: Option<&str>, arn: &str) -> Result<bool> {
-    let v = read_json_or_absent(
-        profile,
-        &[
-            "sns",
-            "get-topic-attributes",
-            "--topic-arn",
-            arn,
-            "--output",
-            "json",
-        ],
-        &["NotFound"],
-    )?;
-    Ok(v.is_some())
-}
-
-fn read_cloudwatch_alarm(profile: Option<&str>, name: &str) -> Result<Option<Value>> {
-    let out = read_call(
-        profile,
-        &[
-            "cloudwatch",
-            "describe-alarms",
-            "--alarm-names",
-            name,
-            "--output",
-            "json",
-        ],
-    )?;
-    if !out.status.success() {
-        bail!(
-            "aws cloudwatch describe-alarms failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).context("parsing describe-alarms output")?;
-    Ok(v.get("MetricAlarms")
-        .and_then(|a| a.as_array())
-        .and_then(|arr| arr.first().cloned()))
-}
-
-fn aws(profile: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
-    let mut cmd = Command::new("aws");
-    if let Some(p) = profile {
-        cmd.args(["--profile", p]);
-    }
-    cmd.args(args)
-        .output()
-        .with_context(|| format!("running aws {}", args.join(" ")))
 }
 
 // ── the pure decision layer ───────────────────────────────────────────────
@@ -1092,20 +846,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // ── the read-only allowlist itself ────────────────────────────────────
-
-    #[test]
-    fn read_layer_only_issues_read_only_verbs() {
-        for (service, verb) in READ_ONLY_CALLS {
-            assert!(
-                verb.starts_with("get-")
-                    || verb.starts_with("describe-")
-                    || verb.starts_with("list-")
-                    || verb.starts_with("head-"),
-                "{service} {verb} is not a read-only verb"
-            );
-        }
-    }
+    // The read-only allowlist itself is now consolidated at
+    // `super::io::READ_ONLY_CALLS`, with its own guard test in `io.rs`
+    // (CORE-004 pt6) — nothing to duplicate here.
 
     // ── generic helpers ────────────────────────────────────────────────────
 
