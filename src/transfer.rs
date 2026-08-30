@@ -5,12 +5,67 @@
 
 use crate::error::Result;
 use crate::progress::Progress;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// What to share: a resolved local path plus the policy for the resulting link.
+/// A named source of bytes to share: a required recipient-facing display
+/// name, plus either a local path (today's only producer) or a caller-driven
+/// stream. No I/O happens in this type — it's a description of where the
+/// bytes will come from, resolved by the backend that consumes it.
+pub struct NamedInput {
+    pub filename: String,
+    pub body: InputBody,
+}
+
+/// Where a [`NamedInput`]'s bytes come from.
+pub enum InputBody {
+    /// A local file on disk — today's only input kind, preserved byte-for-byte.
+    Path(PathBuf),
+    /// A caller-supplied stream. `len` is the byte count if known up front
+    /// (`None` means unknown until EOF — e.g. piped stdin). `+ Send` lets a
+    /// background-thread producer (the desktop app is the first real one)
+    /// hand a reader across a command boundary without a later breaking
+    /// change; the pipeline itself stays sync/single-threaded.
+    Reader {
+        reader: Box<dyn Read + Send>,
+        len: Option<u64>,
+    },
+}
+
+impl NamedInput {
+    /// Build from a local path. The filename is the path's final component
+    /// (lossily converted if it isn't valid Unicode — a cosmetic difference
+    /// from the historical `to_str()` check, which rejected non-UTF-8 names
+    /// outright). A path with no file-name component (e.g. `/`, `..`) yields
+    /// an empty filename, mirroring the historical `file_name()` miss:
+    /// callers reject an empty filename the same way they rejected the old
+    /// `None`.
+    pub fn from_path(p: impl Into<PathBuf>) -> Self {
+        let path = p.into();
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self {
+            filename,
+            body: InputBody::Path(path),
+        }
+    }
+
+    /// Build from a stream: a required display name, a reader, and its
+    /// length if known up front (`None` = unknown until EOF).
+    pub fn stream(filename: String, reader: Box<dyn Read + Send>, len: Option<u64>) -> Self {
+        Self {
+            filename,
+            body: InputBody::Reader { reader, len },
+        }
+    }
+}
+
+/// What to share: a named input plus the policy for the resulting link.
 pub struct ShareRequest {
-    pub path: PathBuf,
+    pub input: NamedInput,
     pub expires: Duration,
     pub encrypt: bool,
     pub downloads: Option<u32>,
@@ -67,4 +122,57 @@ pub trait Transfer {
     fn list(&self) -> Result<Vec<ShareInfo>>;
     fn revoke(&self, id: &str) -> Result<()>;
     fn status(&self) -> Result<BackendStatus>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CORE-005 pt1: `from_path`'s filename must match what
+    /// `SelfHosted::share` derived from `req.path.file_name()` before this
+    /// abstraction existed — that parity, plus the pre-existing path-based
+    /// share tests passing unchanged through the new shim, is the proof this
+    /// task doesn't regress path inputs.
+    #[test]
+    fn from_path_filename_is_the_final_path_component() {
+        let input = NamedInput::from_path("/a/b/c.txt");
+        assert_eq!(input.filename, "c.txt");
+        match input.body {
+            InputBody::Path(p) => assert_eq!(p, PathBuf::from("/a/b/c.txt")),
+            InputBody::Reader { .. } => panic!("expected a Path body"),
+        }
+    }
+
+    /// `Path::file_name()` returns `None` for a path with no final component
+    /// (e.g. one ending in `..`) — historically the exact condition
+    /// `SelfHosted::share` rejected with "has no usable filename". `from_path`
+    /// has no `Result` to fail with, so it mirrors that miss as an empty
+    /// filename instead; the caller still rejects it, one layer up.
+    #[test]
+    fn from_path_with_no_file_name_component_yields_an_empty_filename() {
+        let input = NamedInput::from_path("..");
+        assert_eq!(input.filename, "");
+        assert!(matches!(input.body, InputBody::Path(_)));
+    }
+
+    #[test]
+    fn stream_carries_the_given_filename_and_known_length() {
+        let reader: Box<dyn Read + Send> = Box::new(std::io::empty());
+        let input = NamedInput::stream("report.pdf".to_string(), reader, Some(42));
+        assert_eq!(input.filename, "report.pdf");
+        match input.body {
+            InputBody::Reader { len, .. } => assert_eq!(len, Some(42)),
+            InputBody::Path(_) => panic!("expected a Reader body"),
+        }
+    }
+
+    #[test]
+    fn stream_with_unknown_length_carries_none() {
+        let reader: Box<dyn Read + Send> = Box::new(std::io::empty());
+        let input = NamedInput::stream("stdin".to_string(), reader, None);
+        match input.body {
+            InputBody::Reader { len, .. } => assert_eq!(len, None),
+            InputBody::Path(_) => panic!("expected a Reader body"),
+        }
+    }
 }

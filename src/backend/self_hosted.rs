@@ -703,18 +703,31 @@ impl Transfer for SelfHosted {
             ));
         }
 
-        let name = req
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| Error::Other(format!("{} has no usable filename", req.path.display())))?
-            .to_string();
+        // Compatibility shim (CORE-005 pt1): resolve `req.input` into an
+        // effective path + filename. Real stream support (staging a Reader
+        // through a temp file) is CORE-005 Task 2 — until then a Reader input
+        // is a typed, legible error rather than a silent no-op.
+        let path = match &req.input.body {
+            InputBody::Path(p) => p.clone(),
+            InputBody::Reader { .. } => {
+                return Err(Error::Other(
+                    "stream input not yet supported (CORE-005 Task 2)".into(),
+                ));
+            }
+        };
+        let name = req.input.filename;
+        if name.is_empty() {
+            return Err(Error::Other(format!(
+                "{} has no usable filename",
+                path.display()
+            )));
+        }
         let store = self.store()?;
 
         if self.cfg.is_full() {
             return self.share_full(
                 &store,
-                &req.path,
+                &path,
                 &name,
                 req.expires,
                 req.downloads.unwrap_or(100),
@@ -739,8 +752,8 @@ impl Transfer for SelfHosted {
             let ct = temp_ct_path();
             progress.step("encrypting");
             let encrypted = (|| -> Result<()> {
-                let reader = File::open(&req.path)
-                    .map_err(|e| Error::Other(format!("opening {}: {e}", req.path.display())))?;
+                let reader = File::open(&path)
+                    .map_err(|e| Error::Other(format!("opening {}: {e}", path.display())))?;
                 let writer = BufWriter::new(
                     File::create(&ct)
                         .map_err(|e| Error::Other(format!("creating {}: {e}", ct.display())))?,
@@ -758,7 +771,7 @@ impl Transfer for SelfHosted {
                 Some(crypto::key_to_fragment(&content_key)),
             )
         } else {
-            (req.path.clone(), None, None)
+            (path.clone(), None, None)
         };
 
         let object_key = share_key(&name);
@@ -1876,7 +1889,7 @@ mod tests {
             ShareRequest {
                 // Never opened: the PIN guard rejects before the path is
                 // even read.
-                path: PathBuf::from("/nonexistent/dove-core-test-fixture.txt"),
+                input: NamedInput::from_path("/nonexistent/dove-core-test-fixture.txt"),
                 expires: Duration::from_secs(3600),
                 encrypt: false,
                 downloads: None,
@@ -1892,6 +1905,44 @@ mod tests {
         };
         assert!(matches!(err, Error::Config(_)));
         assert!(err.to_string().contains("PIN"), "{err}");
+    }
+
+    /// CORE-005 pt1: a `Reader` input hits the compatibility shim's typed
+    /// error rather than being silently ignored or panicking. This locks the
+    /// shim boundary — CORE-005 Task 2 replaces this branch with real temp-file
+    /// staging, and should have to change this test to do it.
+    #[test]
+    fn share_of_a_stream_input_is_the_not_yet_supported_error() {
+        let cfg = SelfHostedConfig {
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            profile: None,
+            endpoint: None,
+            table: None,
+            gate_url: None, // not full tier
+            distribution_id: None,
+        };
+        let backend = Backend::self_hosted("default", &cfg).unwrap();
+        let sh = SelfHosted::from_backend(&backend).unwrap();
+
+        let result = sh.share(
+            ShareRequest {
+                input: NamedInput::stream("report.pdf".into(), Box::new(std::io::empty()), Some(0)),
+                expires: Duration::from_secs(3600),
+                encrypt: false,
+                downloads: None,
+                pin: None,
+                from: None,
+                message: None,
+            },
+            &crate::progress::Silent,
+        );
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("expected the shim to reject a Reader input"),
+        };
+        assert!(matches!(err, Error::Other(_)));
+        assert!(err.to_string().contains("CORE-005 Task 2"), "{err}");
     }
 
     #[test]
